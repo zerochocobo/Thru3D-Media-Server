@@ -2,7 +2,7 @@
 
 Run with the project Python, for example:
   python tools/face_beauty_switch_probe.py --video videos/test_4k.mp4 --cycles 3
-Regenerable payloads, a log and JSON results go under build/. No HTTP server is
+A log and JSON results go under build/. Encoded frames stay in memory. No HTTP server is
 started; the same filler worker, predecessor handover and Matter pool are used.
 """
 from __future__ import annotations
@@ -39,7 +39,7 @@ def main() -> int:
         parser.error("video does not exist")
     output = args.output_dir or ROOT / "build" / ("face-beauty-switch-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
     output.mkdir(parents=True, exist_ok=True)
-    # Never overwrite results/payloads from an earlier run.
+    # Never overwrite results from an earlier run.
     if any(output.iterdir()):
         parser.error("output-dir must be empty")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -86,23 +86,24 @@ def main() -> int:
     try:
         for cycle in range(args.cycles):
             for mode in ("rm", "face_beauty"):
-                cache = output / f"cycle-{cycle + 1}-{mode}"
-                cache.mkdir()
+                digest = f"cycle-{cycle + 1}-{mode}"
                 layout = SimpleNamespace(source_path=video, frame_count=frame_count, nal_length_size=4,
                                          fps=meta.timing.effective_fps(config.PASSTHROUGH_MAX_FPS),
                                          frames=[SimpleNamespace(budget=1_000_000)] * frame_count,
                                          source_budget=False, processing_settings=effect_settings(mode, video))
-                filler = routes._Vmp4FramesFiller(digest=cache.name, cache_dir=cache, output_mode=mode)
+                filler = routes._Vmp4FramesFiller(digest=digest, output_mode=mode)
+                reader = object()
                 worker = threading.Thread(target=routes._vmp4_frames_filler_worker,
                                           args=(filler, layout, previous), daemon=True)
                 workers.append(filler)
                 begin = time.monotonic()
                 worker.start()
                 while not filler.done_event.is_set():
+                    filler.reserve(reader, filler.cursor)
                     if mode == "rm" and filler.cursor >= args.cancel_after:
                         # Launch the replacement immediately; its worker must
                         # wait until the predecessor has actually released GPU resources.
-                        filler.stop_event.set()
+                        filler.stop()
                         break
                     if time.monotonic() - begin > args.timeout:
                         raise TimeoutError(f"{mode} did not finish: cursor={filler.cursor} reason={filler.reason}")
@@ -111,7 +112,7 @@ def main() -> int:
                     raise RuntimeError(filler.reason)
                 if mode == "face_beauty" and filler.cursor != frame_count:
                     raise RuntimeError(f"incomplete beauty output: {filler.cursor}/{frame_count}")
-                if not (cache / "frame_000000.bin").is_file():
+                if not filler.first_frame_at:
                     raise RuntimeError(f"{mode} did not produce its first frame")
                 results["runs"].append({"cycle": cycle + 1, "mode": mode, "cursor": filler.cursor,
                                          "state": filler.state, "elapsed_sec": round(time.monotonic() - begin, 3)})
@@ -124,7 +125,7 @@ def main() -> int:
         log.exception("GPU switch probe failed")
     finally:
         for filler in workers:
-            filler.stop_event.set()
+            filler.stop()
         for filler in workers:
             filler.done_event.wait(timeout=5)
         (output / "result.json").write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")

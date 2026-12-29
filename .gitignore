@@ -26,6 +26,9 @@ NVENC
 *.psd
 uv.lock
 *.onnx
+!/models/ZipDepth/video.onnx
+!/models/ZipDepth/video_512.onnx
+!/models/ZipDepth/video_1024.onnx
 *.onnx.data
 # Original DA3 checkpoints and Hugging Face download metadata (regenerable).
 /models/DA3/Small/

@@ -97,6 +97,30 @@ def is_half_equirectangular_source(width: int = 0, height: int = 0) -> bool:
     return abs((width / height) - 2.0) <= 0.02
 
 
+def subtitle_geometry(name: str, width: int, height: int) -> tuple[bool, bool, float, bool]:
+    """SBS, VR180, lens and eye swap for a source-preserving output.
+
+    Follow VRPassthroughPlayer's media_naming.gd. A flat stereo marker
+    takes precedence over the 2:1 fallback. TB and mono are never SBS.
+    """
+    stem = re.sub(r"[\s.\[\]()]+", "_", _as_stem(name).lower())
+
+    def marked(pattern: str) -> bool:
+        return re.search(r"(?:^|[_-])(?:" + pattern + r")(?=$|[_-])", stem) is not None
+
+    if marked(r"tbf?|btf?|ouf?|3dvf?|hou|htb|top[-_]*(?:by[-_]*)?bottom|over[-_]*under"):
+        return False, False, 0., False
+    swap = marked(r"rlf?")
+    pair = swap or marked(r"lrf?|sbsf?|hsbs|3dhf?|3d|left[-_]*(?:by[-_]*)?right|side[-_]*by[-_]*side")
+    if not pair and marked(r"2d|mono"):
+        return False, False, 0., False
+    lens = parse_fisheye_fov(stem)
+    vr = bool(lens) or marked(r"180|180x180|vr180")
+    if not vr and not pair and not marked(r"flat|screen|360|vr360"):
+        vr = is_half_equirectangular_source(width, height)
+    return pair or vr, vr, lens, swap
+
+
 def source_display_stem(stem_or_name: str, width: int = 0, height: int = 0) -> str:
     """Return the DLNA display stem for a source video.
 

@@ -86,7 +86,7 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
         self.assertEqual(strength_multiplier(0.01), 0.1)
         self.assertEqual(strength_multiplier(9.0), 3.0)
 
-    def test_server_env_emits_only_realtime_strength_from_ui_settings(self) -> None:
+    def test_stale_server_settings_use_player_defaults(self) -> None:
         from ui.settings import DEFAULTS, Settings
 
         settings = object.__new__(Settings)
@@ -101,12 +101,12 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
 
         env = Settings.server_env(settings)
 
-        self.assertEqual(env["PT_TWO_DVR_MODEL"], "base")
-        self.assertEqual(env["PT_TWO_DVR_HOLE_FILL"], "soft_shift")
+        self.assertEqual(env["PT_TWO_DVR_MODEL"], "thru3d")
+        self.assertEqual(env["PT_TWO_DVR_HOLE_FILL"], "stretch")
         self.assertEqual(env["PT_TWO_DVR_EYE_DISTANCE_MM"], "65.0")
         self.assertEqual(env["PT_TWO_DVR_STRENGTH"], "1.5")
 
-    def test_dashboard_exposes_only_realtime_strength_and_saves_hidden_defaults(self) -> None:
+    def test_dashboard_saves_selected_live_resolution_and_strength(self) -> None:
         app = QApplication.instance() or QApplication([])
         settings = _FakeSettings()
         page = DashboardPage(I18n("en_US"), settings)
@@ -127,19 +127,20 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
                 index = dialog.strength.findData(1.5)
                 self.assertGreaterEqual(index, 0)
                 dialog.strength.setCurrentIndex(index)
-                page.apply_two_dvr_strength(dialog.selected_strength())
+                dialog.model.setCurrentIndex(dialog.model.findData("zipdepth_512"))
+                page.apply_two_dvr_settings(dialog.selected_model(), dialog.selected_strength())
             finally:
                 dialog.close()
 
-            self.assertEqual(settings.data["two_dvr_live_model"], "base")
-            self.assertEqual(settings.data["two_dvr_live_hole_fill"], "soft_shift")
+            self.assertEqual(settings.data["two_dvr_live_model"], "zipdepth_512")
+            self.assertEqual(settings.data["two_dvr_live_hole_fill"], "stretch")
             self.assertEqual(settings.data["two_dvr_live_eye_distance"], 65.0)
             self.assertEqual(settings.data["two_dvr_live_strength"], 1.5)
         finally:
             page.close()
         app.processEvents()
 
-    def test_offline_page_hides_hole_fill_choice_and_runs_soft_shift(self) -> None:
+    def test_offline_page_syncs_fill_and_passes_selection_to_each_command(self) -> None:
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "input.mp4"
@@ -147,14 +148,10 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
             process = _FakeProcess()
             page = TwoDvrPage(I18n("en_US"), _FakeSettings(), process)
             try:
-                self.assertFalse(hasattr(page, "single_hole_fill"))
-                self.assertFalse(hasattr(page, "batch_hole_fill"))
-                self.assertFalse(hasattr(page, "single_eye_distance"))
-                self.assertFalse(hasattr(page, "batch_eye_distance"))
-                self.assertFalse(hasattr(page, "single_quality"))
-                self.assertFalse(hasattr(page, "batch_quality"))
-                self.assertNotIn("hole_fill", page.single_labels)
-                self.assertNotIn("hole_fill", page.batch_labels)
+                self.assertEqual(page.single_model.currentData(), "thru3d_512")
+                self.assertEqual(page.single_hole_fill.currentData(), "layered")
+                page.single_hole_fill.setCurrentIndex(page.single_hole_fill.findData("stretch"))
+                self.assertEqual(page.batch_hole_fill.currentData(), "stretch")
                 self.assertNotIn("eye", page.single_labels)
                 self.assertNotIn("eye", page.batch_labels)
                 self.assertNotIn("quality", page.single_labels)
@@ -169,6 +166,8 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
                     values = {combo.itemData(index) for index in range(combo.count())}
                     self.assertNotIn("inverse_warp", values)
 
+                page.single_model.setCurrentIndex(page.single_model.findData("zipdepth_1024"))
+                self.assertEqual(page.batch_model.currentData(), "zipdepth_1024")
                 page.single_video.setText(str(src))
                 with patch(
                     "ui.pages.two_dvr_page.probe_video_metadata",
@@ -178,12 +177,19 @@ class TwoDvrUiHoleFillTests(unittest.TestCase):
 
                 self.assertIsNotNone(process.started_args)
                 args = process.started_args or []
-                self.assertEqual(args[args.index("--hole-fill") + 1], "soft_shift")
-                self.assertEqual(args[args.index("--strength") + 1], "1.00")
+                self.assertEqual(args[args.index("--hole-fill") + 1], "stretch")
+                self.assertEqual(args[args.index("--strength") + 1], "0.50")
                 self.assertEqual(args[args.index("--max-side") + 1], "0")
+                self.assertEqual(args[args.index("--model") + 1], "zipdepth_1024")
                 self.assertEqual(args[args.index("--preset") + 1], "p4")
                 self.assertNotIn("--eye-distance", args)
                 self.assertEqual(process.started_env, {"PT_PASSTHROUGH_PYNV_PRESET": "P4"})
+                page.batch_dir.setText(tmp)
+                page.batch_hole_fill.setCurrentIndex(page.batch_hole_fill.findData("layered"))
+                page.run_batch()
+                args = process.started_args
+                self.assertEqual(args[args.index("--hole-fill") + 1], "layered")
+                self.assertEqual(page.settings.data["two_dvr_offline_hole_fill"], "layered")
             finally:
                 page.close()
                 app.processEvents()

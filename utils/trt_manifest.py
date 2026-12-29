@@ -4,7 +4,6 @@ import ctypes
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -197,24 +196,27 @@ def save_manifest(manifest: dict, model_key: str | None = None, cache_dir: Path 
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def remove_cache_files(cache_dir: Path, *, preserve_names: set[str] | None = None) -> None:
+    """Limit cleanup to generated files. --cache-dir can point at a shared folder."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for path in cache_dir.iterdir():
+        if path.name in (preserve_names or ()) or not path.is_file():
+            continue
+        if (path.name in _CACHE_METADATA_NAMES or path.name == "offline_trt_engines.marker.json"
+                or path.suffix in {".engine", ".profile", ".timing"}
+                or path.name.endswith("_shape_inferred.onnx")
+                or path.match("*_static_b[12]_*x*_ds*.onnx")):
+            path.unlink(missing_ok=True)
+
+
 def clear_cache(model_key: str | None = None, cache_dir: Path | None = None, scope: str | None = None) -> None:
     cache_dir = cache_dir_for_model(model_key, cache_dir, scope)
-    key = normalized_model_key(model_key)
-    offline_scope = str(scope or "").strip().lower() == "offline"
-    if key == TRT_MODEL_RVM and not offline_scope and cache_dir.exists():
-        for path in cache_dir.iterdir():
-            if path.name in {"offline", MATANYONE2_CACHE_KEY, *MATANYONE2_MODEL_KEYS}:
-                continue
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                try:
-                    path.unlink()
-                except OSError:
-                    pass
-    elif cache_dir.exists():
-        shutil.rmtree(cache_dir)
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    remove_cache_files(cache_dir)
+    if normalized_model_key(model_key) == TRT_MODEL_MATANYONE2:
+        for name in MATANYONE2_MODEL_KEYS:
+            child = matanyone2_trt_cache_dir_for_key(name, cache_dir)
+            if child.is_dir() and child.resolve().parent == cache_dir.resolve():
+                remove_cache_files(child)
 
 
 def _sha256(path: Path) -> str:
@@ -436,7 +438,20 @@ def _manifest_engine_files_exist(
             if not engine_artifact_paths(model_cache_dir, recursive=False):
                 return False
         return True
-    return bool(engine_artifact_paths(cache_dir, recursive=False))
+    available = {path.stem: path for path in engine_artifact_paths(cache_dir, recursive=False)}
+    for model in ready:
+        for entry in model["engines"]:
+            if not isinstance(entry, dict):
+                return False
+            # Older manifests used human-readable shapes instead of filenames.
+            if "size_bytes" in entry:
+                path = available.get(str(entry.get("shape")))
+                try:
+                    if path is None or path.stat().st_size != entry["size_bytes"]:
+                        return False
+                except OSError:
+                    return False
+    return bool(available)
 
 
 def _rvm_offline_cache_complete(manifest: dict, cache_dir: Path | None = None, scope: str | None = None) -> bool:

@@ -26,6 +26,49 @@ if hasattr(os, "add_dll_directory"):
 
 
 class UiSmokeTests(unittest.TestCase):
+    def test_subtitle_preview_drops_stale_jobs_and_maps_fisheye_selection(self):
+        from types import SimpleNamespace
+
+        from PIL import Image
+        from PySide6.QtCore import QPoint, QPointF, QRect
+        from PySide6.QtWidgets import QApplication
+        from pipeline.subtitle_projection import selection_angles
+        from ui.i18n import I18n
+        from ui.pages.subtitle_page import SubtitlePage
+        from ui.settings import DEFAULTS
+
+        app = QApplication.instance() or QApplication([])
+        page = SubtitlePage(I18n("zh_CN"), SimpleNamespace(data=dict(DEFAULTS)))
+        try:
+            page.video_path.setText("movie_FISHEYE190.mp4")
+            image = Image.new("RGB", (800, 400))
+            result = (dict(width=800, height=400, duration=3.0), image,
+                      image.crop((0, 0, 400, 400)), True, 190)
+            page._worker_finished("frame", page._generation["frame"], result, "")
+            self.assertTrue(page.preview_button.isEnabled())
+            self.assertEqual(page.time_slider.maximum(), 2)
+            canvas = page.original_canvas
+            canvas.image_rect = QRect(10, 20, 400, 400)
+            canvas.start = QPoint(210, 100)
+            canvas.mouseReleaseEvent(SimpleNamespace(position=lambda: QPointF(290, 180)))
+            yaw, pitch, fov = selection_angles(.6, .3, .2, 190)
+            self.assertEqual(page.draft["subtitle_yaw"], round(yaw, 2))
+            self.assertEqual(page.draft["subtitle_pitch"], round(pitch, 2))
+            self.assertEqual(page.draft["subtitle_fov"], round(fov, 2))
+            old_preview = page._generation["preview"]
+            page.alpha.setCurrentIndex(3)
+            page._worker_finished("preview", old_preview, image, "")
+            self.assertIsNone(page.preview_canvas.pixmap)
+            self.assertEqual(page.draft["subtitle_mode"], "auto")
+            old_frame = page._generation["frame"]
+            page.time_slider.setValue(1)
+            page._worker_finished("frame", old_frame, result, "")
+            self.assertFalse(page.preview_button.isEnabled())
+            self.assertIsNone(canvas.pixmap)
+        finally:
+            page.close()
+            app.processEvents()
+
     def test_startup_overlay_offers_gpu_repair_for_warmup_failure_only(self) -> None:
         from PySide6.QtWidgets import QApplication
         from ui.i18n import I18n
@@ -296,6 +339,20 @@ class UiSmokeTests(unittest.TestCase):
                 page = SettingsPage(i18n, settings)
                 try:
                     self.assertEqual(page.playback_mode.currentData(), "virtual")
+                    self.assertEqual(page.realtime_matte.currentData(), "lite512")
+                    self.assertTrue(page.trt_enabled.isEnabled())
+                    self.assertEqual(page.realtime_matte.findData("t768"), -1)
+                    settings.data["realtime_matte"] = "t768"
+                    settings.save()
+                    fast = settings_module.Settings()
+                    self.assertEqual(fast.data["realtime_matte"], "lite512")
+                    self.assertEqual(fast.realtime_env()["PT_REALTIME_MATTE"], "lite512")
+                    self.assertNotIn("PT_REALTIME_MATTE", fast.server_env())
+                    self.assertTrue(page.trt_enabled.isEnabled())
+                    self.assertFalse(page.trt_configure_button.isEnabled())
+                    page.realtime_matte.setCurrentIndex(page.realtime_matte.findData("rvm"))
+                    self.assertTrue(page.trt_configure_button.isEnabled())
+                    self.assertEqual(settings_module.Settings().realtime_env()["PT_REALTIME_MATTE"], "rvm")
                     self.assertEqual(settings.server_env()["PT_PASSTHROUGH_SEEK_DLNA"], "1")
                     page.playback_mode.setCurrentIndex(page.playback_mode.findData("live"))
                     reloaded = settings_module.Settings()
@@ -310,6 +367,8 @@ class UiSmokeTests(unittest.TestCase):
                             page.sync_from_settings()
                             save.assert_not_called()
                         self.assertEqual(page.playback_mode.currentData(), "live")
+                        self.assertEqual(page.realtime_matte.currentData(), "rvm")
+                        self.assertEqual(page.realtime_matte.findData("t768"), -1)
                         self.assertIn("MP4", page.playback_mode.itemText(0))
                         self.assertNotEqual(page.playback_mode_note.text(), "playback.apply_note")
                         with patch("ui.pages.settings_page.QMessageBox.information") as help_box:
@@ -414,11 +473,11 @@ class UiSmokeTests(unittest.TestCase):
             self.assertTrue(window.dashboard.cards["alpha2d"].is_checked())
             self.assertTrue(window.dashboard.cards["green"].summary_label.text().startswith("[GREEN]"))
             self.assertEqual(window.dashboard.cards["alpha"].summary_label.text(), "[ALPHA]最好的透视效果")
-            self.assertTrue(window.dashboard.cards["alpha"].config_button.isHidden())
+            self.assertFalse(window.dashboard.cards["alpha"].config_button.isHidden())
             for card in window.dashboard.cards.values():
                 self.assertNotIn(window.i18n.t("playback.virtual"), card.summary_label.text())
                 self.assertNotIn(window.i18n.t("playback.live"), card.summary_label.text())
-            self.assertFalse(window.dashboard.cards["alpha"].help_button.isHidden())
+            self.assertTrue(window.dashboard.cards["alpha"].help_button.isHidden())
             self.assertTrue(window.dashboard.cards["superres"].summary_label.text().startswith("[SuperRes]"))
             self.assertTrue(window.dashboard.cards["two_dvr"].summary_label.text().startswith("[2D>3D]"))
             self.assertTrue(window.dashboard.cards["si"].summary_label.text().startswith("[SI]"))
@@ -465,7 +524,7 @@ class UiSmokeTests(unittest.TestCase):
             self.assertEqual(page.performance_output_size.itemData(1), 4096)
             self.assertTrue(page.trt_enabled_label.text())
             self.assertTrue(page.trt_configure_button.text())
-            self.assertFalse(page.trt_enabled.isEnabled())
+            self.assertTrue(page.trt_enabled.isEnabled())
             self.assertTrue(page.gpu_cache_repair_button.text())
             self.assertTrue(page.gpu_cache_repair_note.text())
             window.settings.data["inference_backend"] = "tensorrt"
@@ -550,7 +609,7 @@ class UiSmokeTests(unittest.TestCase):
             self.assertFalse(window.offline.single_segments_config_button.isHidden())
             self.assertTrue(window.offline.single_start.isHidden())
             self.assertEqual(window.offline.batch_quality_speed.count(), 3)
-            self.assertEqual(window.offline.single_engine.count(), 2)
+            self.assertEqual(window.offline.single_engine.count(), 3)
             self.assertEqual(window.offline.single_engine.itemData(0), "rvm_fast")
             self.assertEqual(window.offline.single_engine.itemData(1), "matanyone2")
             self.assertEqual(window.offline.single_recognition.count(), 3)
@@ -562,6 +621,16 @@ class UiSmokeTests(unittest.TestCase):
             self.assertFalse(window.offline.single_trt_enabled.isEnabled())
             self.assertTrue(window.offline.single_matanyone_help.isHidden())
             self.assertTrue(window.offline.batch_matanyone_help.isHidden())
+            for scope in ("single", "batch"):
+                combo = getattr(window.offline, scope + "_engine")
+                combo.setCurrentIndex(combo.findData("t768"))
+                self.assertIn("768", combo.currentText())
+                self.assertTrue(getattr(window.offline, scope + "_precision").isHidden())
+                self.assertTrue(getattr(window.offline, scope + "_trt_configure_button").isHidden())
+                env = {}
+                window.offline._apply_offline_trt_env(env, scope, "t768")
+                self.assertEqual(env["PT_OFFLINE_RVM_TRT_ENABLE"], "0")
+                combo.setCurrentIndex(0)
             window.offline.single_engine.setCurrentIndex(1)
             app.processEvents()
             self.assertFalse(window.offline.single_matanyone_help.isHidden())

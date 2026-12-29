@@ -26,6 +26,7 @@ from utils.offline_outputs import (
     is_internal_intermediate_name,
     is_offline_passthrough_output_name,
 )
+from utils.two_dvr_manifest import MANIFEST_SUFFIX as TWO_DVR_MANIFEST_SUFFIX
 from utils.video_metadata import probe_video_metadata, select_backend
 
 log = get("media_index")
@@ -339,13 +340,18 @@ class MediaIndex:
                 si_source_name = _si_sidecar_source_name(child.name).lower()
                 is_si_sidecar = is_file and bool(si_source_name) and si_source_name in child_names
                 is_subtitle = is_file and is_subtitle_path(child)
-                if not is_dir and not is_video and not is_image and not is_si_sidecar and not is_subtitle:
+                is_two_dvr_manifest = (
+                    is_file and child.name.lower().endswith(TWO_DVR_MANIFEST_SUFFIX)
+                    and child.name[:-len(TWO_DVR_MANIFEST_SUFFIX)].lower() in child_names
+                )
+                if not (is_dir or is_video or is_image or is_si_sidecar or is_subtitle or is_two_dvr_manifest):
                     continue
                 st = child.stat()
-                if is_subtitle:
+                if is_subtitle or is_two_dvr_manifest:
                     # Sidecars invalidate DIDL metadata without becoming
                     # standalone playable entries or triggering video probes.
-                    signature_parts.append(f"{child.name}|subtitle|{int(st.st_size)}|{int(st.st_mtime_ns)}")
+                    kind = "subtitle" if is_subtitle else "2dvr"
+                    signature_parts.append(f"{child.name}|{kind}|{int(st.st_size)}|{int(st.st_mtime_ns)}")
                     continue
                 if is_si_sidecar and not is_video and not is_image:
                     signature_parts.append(f"{child.name}|si-sidecar|{int(st.st_size)}|{int(st.st_mtime_ns)}")

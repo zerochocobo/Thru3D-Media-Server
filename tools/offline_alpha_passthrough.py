@@ -496,7 +496,8 @@ class RvmOfflineEngine(OfflineMattingEngine):
     def __init__(self, model: Path | None = None, args=None):
         if model is not None:
             config.MODEL_PATH = model
-            _configure_offline_rvm_tensorrt(model)
+            if model.name != config.SELF_TRAINED["t768"][0]:
+                _configure_offline_rvm_tensorrt(model)
         from pipeline.matting import Matter
 
         self.matter = Matter()
@@ -1177,6 +1178,10 @@ def main() -> int:
     args._y26br_child = bool(args.y26br_prepass_out)
     args._tool_name = "offline_alpha_passthrough"
 
+    if args.engine == "rvm":
+        from utils.realtime_matte import prepare_offline_runtime
+
+        prepare_offline_runtime(args.model)
     import PyNvVideoCodec as nvc
     if args.no_warmup:
         config.MATTING_WARMUP_RUNS = 0
@@ -1185,8 +1190,7 @@ def main() -> int:
     if args.rvm_downsample_ratio > 0:
         config.RVM_DOWNSAMPLE_RATIO = float(args.rvm_downsample_ratio)
     if args.engine == "rvm":
-        config.RVM_SCENE_RESET = True
-        config.RVM_ALPHA_SMOOTH = True
+        config.configure_offline_matte(args.model)
     if args.alpha_stride > 0:
         config.ALPHA_STRIDE = int(args.alpha_stride)
     config.MATTING_SBS_BATCH = bool(args.sbs_batch)

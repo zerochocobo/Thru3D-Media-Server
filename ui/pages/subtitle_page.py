@@ -1,15 +1,13 @@
 ﻿from __future__ import annotations
 
-import sys
-import tempfile
+import math
 import threading
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
-from media_library import safe_resolve_path
-
 from PIL import Image, ImageQt
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, Qt, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -35,11 +33,9 @@ from ui.log_limits import UI_LOG_MAX_BLOCKS
 from ui.log_sanitizer import clean_log_text
 from ui.page_icons import BACK_ICON_SIZE, back_icon
 from ui.settings import DEFAULTS
-from ui.subtitle_preview import create_preview_ass, extract_left_eye_frame, generate_preview_image, get_video_info
+from ui.subtitle_preview import generate_preview_image, get_video_info, load_source_frame
 
 
-ROOT = safe_resolve_path(Path(sys.executable)).parent / "_internal" if getattr(sys, "frozen", False) else Path(__file__).absolute().parents[2]
-SUBTITLE_TEMPLATE_PATH = ROOT / "resources" / "subtitle_ass_templates.txt"
 SUBTITLE_PAGE_WIDTH = 1120
 SUBTITLE_PAGE_HEIGHT = 600
 SUBTITLE_SETTING_KEYS = (
@@ -104,6 +100,7 @@ class PreviewCanvas(QWidget):
     def __init__(self, selectable: bool = False) -> None:
         super().__init__()
         self.selectable = selectable
+        self.fisheye_fov = 0.0
         self.pixmap: QPixmap | None = None
         self.image_rect = QRect()
         self.start: QPoint | None = None
@@ -119,6 +116,7 @@ class PreviewCanvas(QWidget):
 
     def set_message(self, text: str) -> None:
         self.pixmap = None
+        self.start = None
         self.selection = QRect()
         self._message = text
         self.update()
@@ -162,12 +160,18 @@ class PreviewCanvas(QWidget):
         y2 = max(0, min(rect.bottom() - self.image_rect.top(), self.image_rect.height()))
         if abs(x2 - x1) < 4 or abs(y2 - y1) < 4:
             return
-        center_x = (x1 + x2) / 2.0
-        center_y = (y1 + y2) / 2.0
-        yaw = (center_x / self.image_rect.width()) * 180.0 - 90.0
-        pitch = 90.0 - (center_y / self.image_rect.height()) * 180.0
-        fov = max(10.0, min(130.0, (abs(x2 - x1) / self.image_rect.width()) * 180.0))
-        self.region_selected.emit(yaw, pitch, fov)
+        from pipeline.subtitle_projection import selection_angles
+
+        width, height = self.image_rect.width(), self.image_rect.height()
+        # Fisheye coordinates are relative to the centred lens circle.
+        sx, sy = (min(width, height),) * 2 if self.fisheye_fov else (width, height)
+        cx = 0.5 + (x1 + x2 - width) / (2 * sx)
+        cy = 0.5 + (y1 + y2 - height) / (2 * sy)
+        if self.fisheye_fov and math.hypot(cx - 0.5, cy - 0.5) > 0.5:
+            self.selection = QRect()
+            self.update()
+            return
+        self.region_selected.emit(*selection_angles(cx, cy, (x2 - x1) / sx, self.fisheye_fov))
 
     def mouseDoubleClickEvent(self, event) -> None:
         if self.pixmap is not None and self.image_rect.contains(event.position().toPoint()):
@@ -192,13 +196,12 @@ class ImageZoomCanvas(QWidget):
             return
         width = max(1, int(self.source.width() * self.scale))
         height = max(1, int(self.source.height() * self.scale))
-        scaled = self.source.scaled(width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        if self.offset.isNull() and (scaled.width() < self.width() or scaled.height() < self.height()):
-            x = (self.width() - scaled.width()) // 2
-            y = (self.height() - scaled.height()) // 2
-            painter.drawPixmap(x, y, scaled)
-        else:
-            painter.drawPixmap(self.offset, scaled)
+        # Clip to the viewport instead of allocating an 8x zoomed 4K raster.
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        origin = self.offset
+        if origin.isNull() and (width < self.width() or height < self.height()):
+            origin = QPoint((self.width() - width) // 2, (self.height() - height) // 2)
+        painter.drawPixmap(QRect(origin.x(), origin.y(), width, height), self.source)
 
     def wheelEvent(self, event) -> None:
         old_scale = self.scale
@@ -241,12 +244,7 @@ class ImageZoomDialog(QDialog):
 
 
 class SubtitlePage(QWidget):
-    frame_loaded = Signal(object)
-    preview_loaded = Signal(object)
-    worker_log = Signal(str)
-    worker_error = Signal(str)
-    frame_done = Signal()
-    preview_done = Signal()
+    worker_finished = Signal(str, int, object, str)
 
     def __init__(self, i18n, settings) -> None:
         super().__init__()
@@ -263,7 +261,8 @@ class SubtitlePage(QWidget):
         self.settings = settings
         self.draft = {key: settings.data.get(key, DEFAULTS.get(key)) for key in SUBTITLE_SETTING_KEYS}
         self.video_info: dict | None = None
-        self.frame_ready = False
+        self._frame: Image.Image | None = None
+        self._generation = {"info": 0, "frame": 0, "preview": 0}
 
         self.title_label = QLabel()
         self.subtitle_note_label = QLabel()
@@ -402,7 +401,7 @@ class SubtitlePage(QWidget):
 
     def _bind(self) -> None:
         self.browse_video_button.clicked.connect(self.browse_video)
-        self.video_path.textChanged.connect(lambda _text: self.invalidate_frame())
+        self.video_path.textChanged.connect(self._source_changed)
         self.load_frame_button.clicked.connect(self.load_frame)
         self.preview_button.clicked.connect(self.generate_preview)
         self.save_button.clicked.connect(self.save_settings)
@@ -411,12 +410,7 @@ class SubtitlePage(QWidget):
         self.time_slider.valueChanged.connect(self.update_time_label)
         self.time_slider.valueChanged.connect(self.invalidate_frame)
         self.original_canvas.region_selected.connect(self.apply_region)
-        self.frame_loaded.connect(self.on_frame_loaded)
-        self.preview_loaded.connect(self.preview_canvas.set_pil_image)
-        self.worker_log.connect(self.append_log)
-        self.worker_error.connect(lambda text: self.append_log(f"Error: {text}"))
-        self.frame_done.connect(lambda: self.load_frame_button.setEnabled(True))
-        self.preview_done.connect(lambda: self.preview_button.setEnabled(self.frame_ready))
+        self.worker_finished.connect(self._worker_finished, Qt.QueuedConnection)
         self.preview_canvas.image_double_clicked.connect(self.open_preview_viewer)
         for button in (self.mode_dual, self.mode_left, self.mode_right):
             button.toggled.connect(self.save_values)
@@ -429,101 +423,105 @@ class SubtitlePage(QWidget):
         if not path:
             return
         self.video_path.setText(path)
-        self.invalidate_frame()
         self.load_video_info()
 
-    def load_video_info(self) -> None:
-        try:
-            info = get_video_info(self.video_path.text())
-            self.video_info = info
-            duration = int(float(info.get("duration", 0))) if info else 0
-            self.time_slider.setRange(0, max(0, duration))
-            self.append_log(self.i18n.t("subtitle.loaded_video").format(info.get("width"), info.get("height"), info.get("duration", 0)))
-        except Exception as e:
-            self.append_log(f"Error: {e}")
-
-    def load_frame(self) -> None:
-        if not self.video_path.text().strip():
-            return
-        self.load_frame_button.setEnabled(False)
-        self.preview_button.setEnabled(False)
-        self.frame_ready = False
-        self.original_canvas.set_message(self.i18n.t("subtitle.loading_frame"))
+    def _run_worker(self, task: str, work) -> None:
+        self._generation[task] += 1
+        generation = self._generation[task]
+        finished = self.worker_finished
 
         def worker():
             try:
-                image = extract_left_eye_frame(self.video_path.text(), self.time_slider.value())
-                self.frame_loaded.emit(image)
-            except Exception as e:
-                self.worker_error.emit(str(e))
-            finally:
-                self.frame_done.emit()
+                result, error = work(), ""
+            except Exception as exc:
+                result, error = None, str(exc) or type(exc).__name__
+            try:
+                finished.emit(task, generation, result, error)
+            except RuntimeError:
+                # The window may have closed while ffmpeg was decoding.
+                pass
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def generate_preview(self) -> None:
-        if not self.frame_ready:
-            self.append_log(self.i18n.t("subtitle.frame_required"))
+    @Slot(str, int, object, str)
+    def _worker_finished(self, task: str, generation: int, result, error: str) -> None:
+        if generation != self._generation[task]:
             return
-        if not self.video_path.text().strip():
-            self.append_log(self.i18n.t("subtitle.select_video"))
+        if task == "frame":
+            self.load_frame_button.setEnabled(True)
+        elif task == "preview":
+            self.preview_button.setEnabled(self._frame is not None)
+        if error:
+            if task == "frame":
+                self.original_canvas.set_message("")
+            elif task == "preview":
+                self.preview_canvas.set_message("")
+            self.append_log(f"Error: {error}")
+            return
+        if task == "info":
+            self._set_video_info(result)
+        elif task == "frame":
+            info, frame, original, project, lens = result
+            if self.video_info is None:
+                self._set_video_info(info)
+            self._frame = frame
+            self.original_canvas.fisheye_fov = lens
+            self.original_canvas.selectable = project
+            self.original_canvas.set_pil_image(original)
+            self.original_box.setTitle(self.i18n.t("subtitle.original" if project else "offline.video"))
+            self.region_label.setVisible(project)
+            self.preview_button.setEnabled(True)
+        elif task == "preview":
+            self.preview_canvas.set_pil_image(result)
+            self.append_log(self.i18n.t("subtitle.preview_done"))
+
+    def _source_changed(self) -> None:
+        self._generation["info"] += 1
+        self.video_info = None
+        self.time_slider.setRange(0, 0)
+        self.invalidate_frame()
+
+    def load_video_info(self) -> None:
+        self._run_worker("info", partial(get_video_info, self.video_path.text().strip()))
+
+    def _set_video_info(self, info: dict) -> None:
+        self.video_info = info
+        duration = float(info.get("duration", 0))
+        self.time_slider.setRange(0, max(0, math.ceil(duration) - 1))
+        self.append_log(self.i18n.t("subtitle.loaded_video").format(info["width"], info["height"], duration))
+
+    def load_frame(self) -> None:
+        path = self.video_path.text().strip()
+        if not path:
+            return
+        self.invalidate_frame()
+        self.load_frame_button.setEnabled(False)
+        self.original_canvas.set_message(self.i18n.t("subtitle.loading_frame"))
+        self._run_worker("frame", partial(load_source_frame, path, self.time_slider.value(), self.video_info))
+
+    def generate_preview(self) -> None:
+        if self._frame is None:
+            self.append_log(self.i18n.t("subtitle.frame_required"))
             return
         self.preview_button.setEnabled(False)
         self.preview_canvas.set_message(self.i18n.t("subtitle.generating_preview"))
-
-        def worker():
-            ass_file = ""
-            try:
-                out = str(Path(tempfile.gettempdir()) / "ptserver_subtitle_preview.jpg")
-                ass_file = self._create_preview_ass()
-                generate_preview_image(
-                    self.video_path.text(),
-                    ass_file,
-                    self.time_slider.value(),
-                    out,
-                    fov=float(self.draft.get("subtitle_fov", 60.0)),
-                    yaw=float(self.draft.get("subtitle_yaw", 0.0)),
-                    pitch=float(self.draft.get("subtitle_pitch", 0.0)),
-                    transparency_percent=float(self._alpha_percent()),
-                    mode=self._mode_value(),
-                    distance_m=float(self._distance_m()),
-                    subtitle_direction=str(self.direction.currentData() or self.direction.currentText() or "horizontal_bottom"),
-                )
-                image = Image.open(out).copy()
-                self.preview_loaded.emit(image)
-                self.worker_log.emit(self.i18n.t("subtitle.preview_done"))
-            except Exception as e:
-                self.worker_error.emit(str(e))
-            finally:
-                if ass_file:
-                    try:
-                        Path(ass_file).unlink()
-                    except OSError:
-                        pass
-                self.preview_done.emit()
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._run_worker("preview", partial(
+            generate_preview_image, self._frame, Path(self.video_path.text().strip()).stem,
+            self.i18n.t("subtitle.preview_test_text"), dict(self.draft),
+            str(self.settings.data.get("background_color") or DEFAULTS["background_color"]),
+        ))
 
     def invalidate_frame(self) -> None:
-        self.frame_ready = False
-        self.preview_button.setEnabled(False)
+        self._generation["frame"] += 1
+        self._frame = None
+        self.load_frame_button.setEnabled(True)
+        self.original_canvas.set_message("")
+        self._invalidate_preview()
 
-    def on_frame_loaded(self, image: Image.Image) -> None:
-        self.original_canvas.set_pil_image(image)
-        self.frame_ready = True
-        self.preview_button.setEnabled(True)
-
-    def _create_preview_ass(self) -> str:
-        info = self.video_info or get_video_info(self.video_path.text())
-        if not info:
-            raise RuntimeError("Unable to read video info")
-        return create_preview_ass(
-            info,
-            SUBTITLE_TEMPLATE_PATH,
-            self.i18n.t("subtitle.preview_test_text"),
-            subtitle_color=str(self.draft.get("subtitle_color") or ""),
-            background_color=str(self.settings.data.get("background_color") or "808080"),
-        )
+    def _invalidate_preview(self) -> None:
+        self._generation["preview"] += 1
+        self.preview_canvas.set_message("")
+        self.preview_button.setEnabled(self._frame is not None)
 
     def open_preview_viewer(self) -> None:
         if self.preview_canvas.pixmap is None:
@@ -533,6 +531,7 @@ class SubtitlePage(QWidget):
         dialog.exec()
 
     def apply_region(self, yaw: float, pitch: float, fov: float) -> None:
+        self._invalidate_preview()
         self.draft["subtitle_yaw"] = round(yaw, 2)
         self.draft["subtitle_pitch"] = round(pitch, 2)
         self.draft["subtitle_fov"] = round(fov, 2)
@@ -551,6 +550,9 @@ class SubtitlePage(QWidget):
 
     def save_values(self) -> None:
         mode = self._mode_value()
+        if mode == "dual" and self.draft.get("subtitle_mode") == "auto":
+            mode = "auto"
+        previous = dict(self.draft)
         direction = self.direction.currentData() or self.direction.currentText() or "horizontal_bottom"
         self.draft.update(
             {
@@ -559,9 +561,10 @@ class SubtitlePage(QWidget):
                 "subtitle_color": str(self.subtitle_color.currentData() or ""),
                 "subtitle_distance_m": float(self._distance_m()),
                 "subtitle_alpha": max(0.0, min(1.0, 1.0 - self._alpha_percent() / 100.0)),
-                "subtitle_v360": True,
             }
         )
+        if self.draft != previous:
+            self._invalidate_preview()
 
     def save_settings(self) -> None:
         self.save_values()
@@ -610,7 +613,7 @@ class SubtitlePage(QWidget):
     def restore_defaults(self) -> None:
         for key in SUBTITLE_SETTING_KEYS:
             self.draft[key] = DEFAULTS[key]
-        self.draft["subtitle_mode"] = "dual"
+        self._invalidate_preview()
         self.load_values()
 
     def update_distance_visibility(self) -> None:
@@ -655,7 +658,7 @@ class SubtitlePage(QWidget):
         self.alpha_label.setText(self.i18n.t("subtitle.alpha"))
         self.direction_label.setText(self.i18n.t("subtitle.direction"))
         self.subtitle_color_label.setText(self.i18n.t("subtitle.srt_color"))
-        self.original_box.setTitle(self.i18n.t("subtitle.original"))
+        self.original_box.setTitle(self.i18n.t("subtitle.original" if self.original_canvas.selectable else "offline.video"))
         self.preview_box.setTitle(self.i18n.t("subtitle.preview"))
         self.direction.blockSignals(True)
         self.subtitle_color.blockSignals(True)

@@ -56,6 +56,21 @@ class VirtualRuntimePathTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(loaded[name], self.root / name.lower())
 
+    def test_config_keeps_unavailable_media_root_and_initializes_next_root(self) -> None:
+        # A file as a parent reliably prevents mkdir, even on machines with no mapped drive.
+        unavailable = self.src / "media"
+        available = self.root / "videos"
+        with (
+            patch.dict(os.environ, {"PT_VIDEO_DIR": f"{unavailable}|{available}"}),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            loaded = runpy.run_path(config.__file__)
+        self.assertIn(str(unavailable), "\n".join(logs.output))
+        self.assertEqual(loaded["VIDEO_DIRS"], [unavailable, available])
+        self.assertEqual(loaded["MEDIA_LIBRARY"].key_to_path("media"), unavailable)
+        self.assertEqual(loaded["MEDIA_LIBRARY"].key_to_path("videos"), available)
+        self.assertTrue(available.is_dir())
+
     def test_preconverted_media_candidate_on_mapped_drive(self) -> None:
         cached = self.root / "cached.mp4"
         cached.touch()

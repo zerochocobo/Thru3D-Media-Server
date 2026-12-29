@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import os
 import argparse
+import hashlib
+import json
+import os
 import shutil
 import stat
 import subprocess
@@ -13,11 +15,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "Thru3D_Media_Server"
 SERVER_NAME = "pt_core"
-DIST_DIR = ROOT / "dist" / APP_NAME
+DEFAULT_BUILD_DIR = ROOT / "build" / "package"
+BUILD_DIR = DEFAULT_BUILD_DIR
+DIST_DIR = BUILD_DIR / "dist" / APP_NAME
 ICON = ROOT / "resources" / "app.ico"
 VENV = ROOT / ".venv"
 SITE_PACKAGES = VENV / "Lib" / "site-packages"
 DEFAULT_COMPARE_DIR = ROOT / f"{APP_NAME}_compare"
+
+# Microsoft CUDA 12 feed, onnxruntime_gpu-1.28.0-cp312-cp312-win_amd64.
+# The CUDA 13 PyPI wheel has exactly the same distribution name and version.
+# Check the actual provider binaries against the wheel RECORD after freezing.
+ORT_PROVIDER_HASHES = {
+    "onnxruntime_providers_cuda.dll": "e59117bc2d6d417780abf7ec6d517ba3e8f11fb30fac40dae284ff2a35338319",
+    "onnxruntime_providers_tensorrt.dll": "f628b5417c087169ffb33fb1207017a8e1c9baa7024fdcb48a4416bc69593e78",
+}
 
 
 class BuildError(RuntimeError):
@@ -120,6 +132,7 @@ def build_env() -> dict[str, str]:
             path_parts.append(p)
 
     env["PATH"] = os.pathsep.join(str(p) for p in path_parts if p)
+    env["PYINSTALLER_CONFIG_DIR"] = str(BUILD_DIR / "pyinstaller-cache")
     hook_paths = [ROOT / "packaging", ROOT / "packaging" / "hooks"]
     old_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = os.pathsep.join([str(p) for p in hook_paths] + ([old_pythonpath] if old_pythonpath else []))
@@ -172,15 +185,40 @@ def pyinstaller_cmd(env: dict[str, str]) -> list[str]:
     )
 
 
+def configure_build_dir(directory: Path) -> None:
+    global BUILD_DIR, DIST_DIR
+    target = (ROOT / directory).resolve()
+    if (ROOT / "build") not in target.parents:
+        fail(f"Choose a package subdirectory under {ROOT / 'build'}")
+    BUILD_DIR = target
+    DIST_DIR = target / "dist" / APP_NAME
+
+
 def clean() -> None:
-    for path in (
-        ROOT / "build",
-        ROOT / "dist" / APP_NAME,
-        ROOT / "dist" / SERVER_NAME,
-        ROOT / f"{APP_NAME}.spec",
-        ROOT / f"{SERVER_NAME}.spec",
-    ):
+    targets = [
+        path
+        for name in (APP_NAME, SERVER_NAME)
+        for path in (BUILD_DIR / "dist" / name, BUILD_DIR / "work" / name, BUILD_DIR / "spec" / f"{name}.spec")
+    ]
+    for path in targets:
+        if path.resolve() != path:
+            fail(f"Refusing to clean a redirected package path: {path}")
+    for path in targets:
         remove_path(path)
+
+
+def pyinstaller_paths() -> list[str]:
+    return [
+        "--distpath", str(BUILD_DIR / "dist"),
+        "--workpath", str(BUILD_DIR / "work"),
+        "--specpath", str(BUILD_DIR / "spec"),
+        "--paths", str(ROOT),
+        "--additional-hooks-dir", str(ROOT / "packaging/hooks"),
+        "--runtime-hook", str(ROOT / "packaging/runtime_hook_cuda_dlls.py"),
+        # PyInstaller resolves data sources from the generated spec directory.
+        "--add-data", f"{ROOT / 'resources'};resources",
+        "--add-data", f"{ROOT / 'models/rtx_vsr/runtime'};models/rtx_vsr/runtime",
+    ]
 
 
 def build_ui(pyi: list[str], env: dict[str, str]) -> None:
@@ -191,13 +229,10 @@ def build_ui(pyi: list[str], env: dict[str, str]) -> None:
             "--noconsole",
             "--onedir",
             "--icon", str(ICON),
-            "--additional-hooks-dir", "packaging\\hooks",
-            "--runtime-hook", "packaging\\runtime_hook_cuda_dlls.py",
-            "--add-data", "resources;resources",
-            "--add-data", "models\\rtx_vsr\\runtime;models\\rtx_vsr\\runtime",
-            "--add-data", "ui\\app_metadata.json;ui",
-            "--add-data", "ui\\translations;ui\\translations",
-            "--add-data", "ui\\styles;ui\\styles",
+            *pyinstaller_paths(),
+            "--add-data", f"{ROOT / 'ui/app_metadata.json'};ui",
+            "--add-data", f"{ROOT / 'ui/translations'};ui/translations",
+            "--add-data", f"{ROOT / 'ui/styles'};ui/styles",
             "--collect-binaries", "PySide6",
             "--collect-binaries", "shiboken6",
             "--collect-data", "PySide6",
@@ -212,6 +247,7 @@ def build_ui(pyi: list[str], env: dict[str, str]) -> None:
 
 
 def build_server(pyi: list[str], env: dict[str, str]) -> None:
+    from tools.build_player_depth import build as build_depth
     run(
         [
             *pyi,
@@ -219,12 +255,14 @@ def build_server(pyi: list[str], env: dict[str, str]) -> None:
             "--console",
             "--onedir",
             "--icon", str(ICON),
-            "--additional-hooks-dir", "packaging\\hooks",
-            "--runtime-hook", "packaging\\runtime_hook_cuda_dlls.py",
-            "--add-data", "resources;resources",
-            "--add-data", "models\\rtx_vsr\\runtime;models\\rtx_vsr\\runtime",
+            *pyinstaller_paths(),
             "--hidden-import", "offline.convert",
             "--hidden-import", "offline.two_dvr",
+            # Source-run DLLs can be owned by another Windows account or in use.
+            "--add-binary", f"{build_depth(build_root=BUILD_DIR / 'work')};.",
+            "--add-data", f"{ROOT / 'offline/player_shaders'};offline/player_shaders",
+            "--add-data", f"{ROOT / 'offline/player_native/LICENSE'};offline/player_native",
+            "--collect-all", "glcontext",
             "--hidden-import", "tools.offline_passthrough",
             "--hidden-import", "tools.offline_alpha_passthrough",
             "--hidden-import", "tools.warmup_offline_trt",
@@ -240,7 +278,7 @@ def build_server(pyi: list[str], env: dict[str, str]) -> None:
             "--collect-all", "cupy",
             "--collect-all", "cupy_backends",
             "--collect-submodules", "cupy_backends",
-            "--collect-all", "pynvvideocodec",
+            "--collect-all", "PyNvVideoCodec",
             "main.py",
         ],
         env=env,
@@ -249,8 +287,9 @@ def build_server(pyi: list[str], env: dict[str, str]) -> None:
 
 def merge_server_into_app() -> None:
     DIST_DIR.mkdir(parents=True, exist_ok=True)
-    copy_file(ROOT / "dist" / SERVER_NAME / f"{SERVER_NAME}.exe", DIST_DIR / f"{SERVER_NAME}.exe")
-    copy_tree(ROOT / "dist" / SERVER_NAME / "_internal", DIST_DIR / "_internal")
+    server = DIST_DIR.parent / SERVER_NAME
+    copy_file(server / f"{SERVER_NAME}.exe", DIST_DIR / f"{SERVER_NAME}.exe")
+    copy_tree(server / "_internal", DIST_DIR / "_internal")
 
 
 def require_glob(pattern: str, message: str) -> list[Path]:
@@ -297,35 +336,106 @@ def verify_no_duplicate_critical_dlls() -> None:
             fail(f"Duplicated DLL detected: {name} has {len(matches)} copies under _internal")
 
 
+def copy_offline_runtime() -> None:
+    # A fresh install needs the same offline dependencies as a baseline upgrade.
+    base = ROOT / ".base" / APP_NAME
+    tools = Path(os.environ.get("PT_FFMPEG_BIN") or base)
+    for name in ("ffprobe", "ffmpeg"):
+        src = tools / f"{name}.exe"
+        target = DIST_DIR / src.name
+        require_file(src)
+        copy_file(src, target)
+        try:
+            result = subprocess.run([str(target), "-version"], cwd=DIST_DIR,
+                                    capture_output=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            fail(f"Cannot launch {target}: {exc}")
+        if result.returncode or not result.stdout.startswith(f"{name} version".encode()):
+            fail(f"Invalid packaged {name}: {target} (rc={result.returncode})")
+
+    # Matting weights are separate installs. Do not collect local model caches.
+    for name in (
+        "get_rvm_model_readme.txt", "get_matanyone2_model_readme.txt",
+        "sam3_onnx/download_sam3-onnx-models.txt", "yolo26m/get_yolo26m_model_readme.txt",
+        "efficientsam/get_efficientsam_model_readme.txt",
+    ):
+        src = ROOT / "models" / name
+        require_file(src)
+        copy_file(src, DIST_DIR / "models" / name)
+
+
 def prepare_resources_and_models() -> None:
+    from utils.realtime_matte import SELF_TRAINED
+
+    # Only versioned first-party graphs are deployed. Never copy user-installed
+    # RVM, TensorRT engines, or other local model caches.
+    files = []
+    for filename, _ in SELF_TRAINED.values():
+        graph = ROOT / "models" / filename
+        manifest = graph.with_suffix(".json")
+        require_file(graph)
+        require_file(manifest)
+        with graph.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != json.loads(manifest.read_bytes())["sha256"]:
+                fail(f"Unexpected Thru3D model: {filename}")
+        files.extend((graph, manifest))
+    from utils.player_models import graph_path, manifest_path
+
+    for key in ("thru3d", "thru3d_512"):
+        for path in (graph_path(ROOT, key), manifest_path(ROOT, key)):
+            require_file(path)
+            files.append(path)
     remove_path(DIST_DIR / "resources")
     remove_path(DIST_DIR / "models")
-    (DIST_DIR / "models").mkdir(parents=True, exist_ok=True)
+    copy_tree(ROOT / "models" / "ZipDepth", DIST_DIR / "models" / "ZipDepth")
+    for path in files:
+        copy_file(path, DIST_DIR / "models" / path.name)
+    copy_offline_runtime()
+
+
+def require_file(path: Path) -> None:
+    if not path.is_file() or path.stat().st_size == 0:
+        fail(f"Missing or empty package file: {path}")
+
+
+def verify_player_depth_runtime() -> None:
+    from utils.player_models import VIDEO_MODELS, graph_path, manifest_path
+
+    internal = DIST_DIR / "_internal"
+    require_file(internal / "player_depth.dll")
+    require_file(internal / "offline/player_native/LICENSE")
+    shaders = internal / "offline/player_shaders"
+    for name in ("stretch.cu", "window.frag", "lift.frag", "down.frag", "across.frag", "reach.frag", "frame.frag"):
+        require_file(shaders / name)
+    require_file(DIST_DIR / "models/ZipDepth/LICENSE.txt")
+    for key, (width, height, _) in VIDEO_MODELS.items():
+        graph = graph_path(DIST_DIR, key)
+        manifest = manifest_path(DIST_DIR, key)
+        require_file(graph)
+        require_file(manifest)
+        try:
+            metadata = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            fail(f"Invalid model manifest {manifest}: {exc}")
+        if not isinstance(metadata, dict) or (metadata.get("width"), metadata.get("height")) != (width, height):
+            fail(f"Invalid model size in {manifest}")
+        with graph.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != metadata.get("frozen_onnx_sha256"):
+                fail(f"Depth model checksum mismatch: {graph}")
 
 
 def search_roots_for_runtime_dlls() -> list[Path]:
     roots: list[Path] = []
-    cudnn_bin = Path(os.environ.get("PT_CUDNN_BIN", ""))
-    cudnn_root = Path(os.environ.get("PT_CUDNN_PATH", ""))
-    configured_roots = []
-    if str(cudnn_bin):
-        configured_roots.append(cudnn_bin)
-    if str(cudnn_root):
-        configured_roots.extend([cudnn_root / "bin", cudnn_root])
-    for p in (
-        *configured_roots,
-        SITE_PACKAGES,
-        SITE_PACKAGES / "nvidia",
-        Path(os.environ.get("CUDA_PATH", "")),
-        Path(os.environ.get("CUDA_HOME", "")),
-    ):
-        if str(p) and p.exists() and p not in roots:
-            try:
-                if DIST_DIR.exists() and p.resolve().is_relative_to(DIST_DIR.resolve()):
-                    continue
-            except OSError:
-                pass
-            roots.append(p)
+    # Path("") is the working tree. Never import old DLLs from dist/ or a
+    # previous build when optional environment variables are unset.
+    configured = [os.getenv("PT_CUDNN_BIN"), os.getenv("PT_CUDNN_PATH"),
+                  SITE_PACKAGES, os.getenv("CUDA_PATH"), os.getenv("CUDA_HOME")]
+    for raw in configured:
+        if not raw:
+            continue
+        path = Path(raw).resolve()
+        if path.is_dir() and path not in roots and not path.is_relative_to(DIST_DIR.resolve()):
+            roots.append(path)
     return roots
 
 
@@ -557,9 +667,19 @@ def verify_cuda_auxiliary_runtime() -> None:
         fail(f"Missing CUDA headers under {DIST_DIR}\\include. Install the matching CUDA Toolkit or make sure CUDA_PATH points to it.")
 
 
+def verify_ort_providers() -> None:
+    for name, expected in ORT_PROVIDER_HASHES.items():
+        path = DIST_DIR / "_internal" / "onnxruntime" / "capi" / name
+        require_file(path)
+        with path.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != expected:
+                fail(f"Unexpected {name}. Use uv sync with the pinned Microsoft CUDA 12 wheel for SM120.")
+
+
 def verify_ort_cuda_ep_runtime() -> None:
-    if not list((DIST_DIR / "_internal").glob("cudnn64_9.dll")):
-        fail("Missing cudnn64_9.dll required by ONNX Runtime CUDAExecutionProvider.")
+    for name in ("cudnn64_9.dll", "cublas64_12.dll", "cublasLt64_12.dll", "cufft64_11.dll",
+                 "cudart64_12.dll", "nvrtc64_120_0.dll"):
+        require_file(DIST_DIR / "_internal" / name)
 
 
 def verify_ort_tensorrt_ep_runtime() -> None:
@@ -577,16 +697,29 @@ def verify_ort_tensorrt_ep_runtime() -> None:
 
 
 def run_frozen_probe(env: dict[str, str]) -> None:
-    run(
-        [
-            str(DIST_DIR / f"{SERVER_NAME}.exe"),
-            "-m",
-            "cuda.pathfinder._dynamic_libs.dynamic_lib_subprocess",
-            "canary",
-            "cudart",
-        ],
-        env=env,
-    )
+    cmd = [
+        str(DIST_DIR / f"{SERVER_NAME}.exe"),
+        "-m", "cuda.pathfinder._dynamic_libs.dynamic_lib_subprocess", "canary", "cudart",
+    ]
+    info(subprocess.list2cmdline(cmd))
+    result = subprocess.run(cmd, cwd=DIST_DIR, env=env, stdout=subprocess.PIPE)
+    if result.returncode:
+        fail(f"Frozen CUDA probe exited with code {result.returncode}")
+    # cuda.pathfinder returns 0 for "not-found" too. Its final nonempty
+    # stdout line is the JSON response, after any loader diagnostics.
+    lines = result.stdout.rstrip().splitlines()
+    try:
+        payload = json.loads(lines[-1]) if lines else None
+    except ValueError as exc:
+        fail(f"Invalid frozen CUDA probe response: {exc}")
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        fail(f"Frozen CUDA probe did not find cudart: {payload!r}")
+    loaded = payload.get("abs_path")
+    expected = (DIST_DIR / "_internal" / "cudart64_12.dll").resolve()
+    require_file(expected)
+    if not isinstance(loaded, str) or not Path(loaded).is_absolute() or Path(loaded).resolve() != expected:
+        fail(f"Frozen CUDA probe loaded {loaded!r}, expected {expected}")
+    info(f"Frozen CUDA probe loaded {expected}")
 
 
 def snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
@@ -612,7 +745,8 @@ def format_bytes(value: int) -> str:
     return f"{value} B"
 
 
-def compare_dist(compare_dir: Path, new_dir: Path = DIST_DIR) -> Path:
+def compare_dist(compare_dir: Path, new_dir: Path | None = None) -> Path:
+    new_dir = new_dir or DIST_DIR
     if not compare_dir.exists():
         fail(f"Compare directory not found: {compare_dir}")
     if not new_dir.exists():
@@ -673,7 +807,7 @@ def compare_dist(compare_dir: Path, new_dir: Path = DIST_DIR) -> Path:
         ),
     )
 
-    output_dir = ROOT / "debug_output"
+    output_dir = BUILD_DIR / "reports"
     output_dir.mkdir(parents=True, exist_ok=True)
     report_path = output_dir / f"build_compare_{time.strftime('%Y%m%d_%H%M%S')}.txt"
     report_path.write_text("\n".join(report_lines), encoding="utf-8")
@@ -688,6 +822,10 @@ def compare_dist(compare_dir: Path, new_dir: Path = DIST_DIR) -> Path:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the PyInstaller onedir release package.")
+    parser.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR,
+                        help="Package directory under build/ (default: build/package).")
+    parser.add_argument("--update-package", action="store_true",
+                        help="Also create the incremental package next to the full package.")
     parser.add_argument(
         "--compare",
         nargs="?",
@@ -707,6 +845,11 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    try:
+        configure_build_dir(args.build_dir)
+    except BuildError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     if args.compare_only:
         try:
             compare_dist(Path(args.compare_only).resolve())
@@ -728,6 +871,7 @@ def main() -> int:
         remove_stale_icu()
         verify_no_duplicate_critical_dlls()
         prepare_resources_and_models()
+        verify_player_depth_runtime()
         verify_rtx_vsr_runtime()
         copy_clip_tokenizer_cache()
         copy_cuda_auxiliary_dlls()
@@ -741,9 +885,13 @@ def main() -> int:
         verify_cuda_auxiliary_runtime()
         verify_ort_cuda_ep_runtime()
         verify_ort_tensorrt_ep_runtime()
+        verify_ort_providers()
         run_frozen_probe(env)
         if args.compare:
             compare_dist(Path(args.compare).resolve())
+        if args.update_package:
+            run([sys.executable, str(ROOT / "make_update_package.py"), "--source", str(DIST_DIR),
+                 "--output", str(DIST_DIR.parent / "update")], env=env)
     except BuildError as e:
         print(f"\nBuild failed.\n{e}", file=sys.stderr)
         return 1

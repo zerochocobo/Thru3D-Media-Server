@@ -421,8 +421,9 @@ def iter_vmp4_frames_range(
 ) -> Iterator[bytes]:
     """Serve a byte range of the virtual file.
 
-    ``wait_for_frame(index) -> Path | None`` is consulted for a frame that is not
-    in ``payload_paths`` yet. It lets the body block briefly on the encoder
+    ``wait_for_frame(index) -> bytes | Path | None`` is consulted for a frame
+    missing from the optional offline snapshot. The server supplies immutable
+    bytes directly from the encoder's sliding window. This lets the body wait
     instead of substituting filler, which both keeps the picture real and paces
     the reader to the rate frames are actually produced - players read far faster
     than realtime and otherwise overrun the encoder within seconds of a seek.
@@ -483,32 +484,30 @@ def iter_vmp4_frames_range(
             continue
 
         fr = region
-        payload_path = (
-            Path(payload_paths[fr.index]) if payload_paths and fr.index in payload_paths else None
-        )
-        if payload_path is None and wait_for_frame is not None:
-            waited = wait_for_frame(fr.index)
-            if waited is not None:
-                payload_path = Path(waited)
-        emitted = 0
-        if payload_path is not None:
+        payload = payload_paths.get(fr.index) if payload_paths else None
+        if payload is None and wait_for_frame is not None:
+            payload = wait_for_frame(fr.index)
+        if isinstance(payload, bytes):
+            emitted = min(len(payload), fr.budget)
+        elif payload is not None:
+            payload = Path(payload)
             try:
-                emitted = min(max(0, int(payload_path.stat().st_size)), fr.budget)
+                emitted = min(payload.stat().st_size, fr.budget)
             except OSError:
-                payload_path = None
                 emitted = 0
-        if payload_path is not None and emitted > 0:
-            if inside < emitted:
-                read = min(emitted - inside, overlap_end - overlap_start)
-                yield from _iter_file_range(payload_path, inside, read, chunk)
-                overlap_start += read
         else:
-            placeholder = layout.placeholder_payload[: fr.budget]
-            emitted = len(placeholder)
-            if inside < emitted:
-                read = min(emitted - inside, overlap_end - overlap_start)
-                yield placeholder[inside : inside + read]
-                overlap_start += read
+            emitted = 0
+        if not emitted:
+            payload = layout.placeholder_payload
+            emitted = min(len(payload), fr.budget)
+        if inside < emitted:
+            read = min(emitted - inside, overlap_end - overlap_start)
+            if isinstance(payload, bytes):
+                for pos in range(inside, inside + read, chunk):
+                    yield payload[pos : min(pos + chunk, inside + read)]
+            else:
+                yield from _iter_file_range(payload, inside, read, chunk)
+            overlap_start += read
 
         if overlap_start < overlap_end:
             filler_start = max(0, overlap_start - fr.offset - emitted)

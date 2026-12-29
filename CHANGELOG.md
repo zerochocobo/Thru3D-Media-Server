@@ -4,6 +4,13 @@ This file only keeps version releases, major bug fixes, major UI/UX updates, and
 
 ## English
 
+### [v1.6.0](prompt/RELEASE_NOTES_v1.6.0.md)
+
+- Adopted the player's ZipDepth models, scene-aware depth stabilization and stereo rendering. Added desktop TensorRT precompilation with backend verification.
+- Unified per-eye VR subtitle placement across preview, streaming and seeking. Fixed unintended line breaks and improved binocular alignment.
+- Kept full-video streaming available after partial exports and corrected reuse after settings changes. Fixed missing audio, final frames and HEVC timing drift.
+- Reduced virtual MP4 disk writes, exposed external subtitles on seekable passthrough entries and kept the server running with offline media drives.
+
 ### 2026-10-15
 
 - **Mapped-drive paths across runtime workflows:** Fixed WinError 1005 from Windows real-path queries on virtual drives such as 115. Single-file, batch, and segmented offline conversion now use safe path resolution for inputs, outputs, and concat lists; the shared fallback also covers media playback, subtitles, converted-file discovery, model loading, GPU/runtime caches, UI resources, and frozen-process startup. Ordinary paths retain canonical resolution, while unsupported virtual volumes retain their accessible drive-letter paths. Cache deletion still requires strict target validation.
@@ -400,6 +407,13 @@ This file only keeps version releases, major bug fixes, major UI/UX updates, and
 - **Core update:** Added initial DLNA time-seek metadata, passthrough HEAD support, and `PT_CONTAINER` support for MP4 and MPEG-TS passthrough output.
 
 ## 中文
+
+### [v1.6.0](prompt/RELEASE_NOTES_v1.6.0.md)
+
+- 引入播放器的 ZipDepth 模型、场景深度稳定和双眼渲染，支持在桌面端预编译 TensorRT 引擎并验证实际推理后端。
+- 统一预览、实时串流和跳转播放的 VR 硬字幕定位，修复意外换行，改善双眼对齐。
+- 离线片段不再阻断整片串流，修改转换设置后不再误用旧成片。修复音轨缺失、末帧丢失和 HEVC 导出音画漂移。
+- 减少虚拟 MP4 写盘，支持向兼容的 DLNA 播放器提供可跳转透视视频的外挂字幕。媒体盘离线时服务器继续运行。
 
 ### 2026-10-15
 

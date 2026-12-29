@@ -5,15 +5,17 @@ import hashlib
 import os
 import shutil
 import stat
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "Thru3D_Media_Server"
-DEFAULT_SOURCE = ROOT / "dist" / APP_NAME
+DEFAULT_SOURCE = ROOT / "build" / "package" / "dist" / APP_NAME
 DEFAULT_BASELINE = ROOT / ".base" / APP_NAME
-DEFAULT_OUTPUT = ROOT / "dist" / "update"
+DEFAULT_OUTPUT = DEFAULT_SOURCE.parent / "update"
 
 
 class UpdatePackageError(RuntimeError):
@@ -100,8 +102,11 @@ def is_changed(src: Path, base: Path, src_size: int, base_size: int) -> bool:
 def validate_paths(source: Path, baseline: Path, output: Path) -> tuple[Path, Path, Path]:
     source = source.resolve()
     baseline = baseline.resolve()
+    absolute_output = Path(os.path.abspath(output))
     output = output.resolve()
 
+    if absolute_output != output:
+        fail(f"Refusing a redirected update directory: {absolute_output}")
     if not source.exists():
         fail(f"Source package directory not found: {source}")
     if not source.is_dir():
@@ -110,21 +115,75 @@ def validate_paths(source: Path, baseline: Path, output: Path) -> tuple[Path, Pa
         fail(f"Baseline package directory not found: {baseline}")
     if not baseline.is_dir():
         fail(f"Baseline package path is not a directory: {baseline}")
-    if output == source or output == baseline:
-        fail("Output directory must be different from source and baseline.")
-    if output in source.parents or output in baseline.parents:
-        fail("Output directory cannot be a parent of source or baseline.")
+    for left, right in ((output, source), (output, baseline), (source, baseline)):
+        if left.is_relative_to(right) or right.is_relative_to(left):
+            fail(f"Package directories must not overlap: {left} and {right}")
 
     return source, baseline, output
 
 
+def _check_existing_output(output: Path, *, clean: bool) -> None:
+    if not output.exists():
+        return
+    if not output.is_dir():
+        fail(f"Update output is not a directory: {output}")
+    if not any(output.iterdir()):
+        return
+    files = set()
+    for path in output.rglob("*"):
+        if path.is_symlink() or path.is_junction():
+            fail(f"Refusing redirected update contents: {path}")
+        if path.is_file():
+            files.add(path.relative_to(output).as_posix())
+    if not clean:
+        return
+    # Only replace a previous update at this location. Preserve directories
+    # containing unrelated files, including additions after the last build.
+    manifest = output / "update_manifest.txt"
+    if not manifest.is_file():
+        fail(f"Refusing to clean unrecognized output directory: {output}")
+    try:
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+        entries = lines[lines.index("ADDED") + 1:lines.index("REMOVED_NOT_INCLUDED")]
+    except (OSError, ValueError) as exc:
+        fail(f"Cannot verify the previous update manifest {manifest}: {exc}")
+    managed = {line[2:].rsplit(" (", 1)[0] for line in entries if line.startswith("  ") and line.endswith(")")}
+    if f"output:     {output}" not in lines or files - managed - {manifest.name}:
+        fail(f"Refusing to clean unrelated files in {output}")
+
+
 def make_update_package(source: Path, baseline: Path, output: Path, *, clean: bool, dry_run: bool) -> Path:
     source, baseline, output = validate_paths(source, baseline, output)
+    if dry_run:
+        return _write_package(source, baseline, output, destination=None)
+    _check_existing_output(output, clean=clean)
+    if not clean:
+        return _write_package(source, baseline, output, destination=output)
 
-    if clean and not dry_run:
-        remove_path(output)
-    if not dry_run:
-        output.mkdir(parents=True, exist_ok=True)
+    # Stage before replacing the last successful update. A copy failure or
+    # a locked file must not leave a partial release in the output directory.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".update-", dir=output.parent) as work:
+        staged = Path(work) / "new"
+        _write_package(source, baseline, output, destination=staged)
+        previous = output.with_name(f".{output.name}-previous-{uuid.uuid4().hex}")
+        if output.exists():
+            _check_existing_output(output, clean=True)
+            output.rename(previous)
+        try:
+            staged.rename(output)
+        except OSError:
+            if previous.exists():
+                previous.rename(output)
+            raise
+        remove_path(previous)
+    return output / "update_manifest.txt"
+
+
+def _write_package(source: Path, baseline: Path, output: Path, *, destination: Path | None) -> Path:
+    dry_run = destination is None
+    if destination is not None:
+        destination.mkdir(parents=True, exist_ok=True)
 
     source_files = snapshot_tree(source)
     baseline_files = snapshot_tree(baseline)
@@ -138,15 +197,15 @@ def make_update_package(source: Path, baseline: Path, output: Path, *, clean: bo
         base_entry = baseline_files.get(rel)
         if base_entry is None:
             added.append(rel)
-            if not dry_run:
-                copy_file(src_path, output / rel)
+            if destination is not None:
+                copy_file(src_path, destination / rel)
                 info(f"copied added: {rel}")
             continue
         base_size, base_path = base_entry
         if is_changed(src_path, base_path, src_size, base_size):
             changed.append(rel)
-            if not dry_run:
-                copy_file(src_path, output / rel)
+            if destination is not None:
+                copy_file(src_path, destination / rel)
                 info(f"copied changed: {rel}")
 
     copied = added + changed
@@ -193,17 +252,18 @@ def make_update_package(source: Path, baseline: Path, output: Path, *, clean: bo
     append_section("CHANGED", changed)
     append_section("REMOVED_NOT_INCLUDED", removed)
 
-    manifest_path = output / "update_manifest.txt"
-    if dry_run:
-        manifest_path = ROOT / "debug_output" / f"update_manifest_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+    if destination is None:
+        manifest_path = ROOT / "build" / "reports" / f"update_manifest_{time.strftime('%Y%m%d_%H%M%S')}.txt"
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        manifest_path = destination / "update_manifest.txt"
     manifest_path.write_text("\n".join(lines), encoding="utf-8")
 
     info("")
     info("Update package:")
     for line in lines[:15]:
         info(line)
-    info(f"manifest: {manifest_path}")
+    info(f"manifest: {manifest_path if dry_run else output / manifest_path.name}")
     return manifest_path
 
 
@@ -242,7 +302,7 @@ def main() -> int:
             clean=not args.no_clean,
             dry_run=args.dry_run,
         )
-    except UpdatePackageError as e:
+    except (UpdatePackageError, OSError) as e:
         info("")
         info(f"Update package failed: {e}")
         return 1

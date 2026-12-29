@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import onnx
 from onnx import TensorProto, helper
@@ -12,7 +13,7 @@ from ui.services.trt_warmup_process import (
     _copy_rvm_shared_1024_artifacts,
     _make_rvm_state_dims_unique,
     _parse_args,
-    _rvm_shared_1024_artifacts_available,
+    _run_static_shape,
 )
 from utils.rvm_static_onnx import static_rvm_model_path
 from utils.trt_manifest import MATANYONE2_CACHE_KEY, shape_inferred_model_path
@@ -70,6 +71,9 @@ class TrtWarmupProcessTests(unittest.TestCase):
             cache_dir = Path(raw)
             (cache_dir / "manifest.json").write_text("{}", encoding="utf-8")
             (cache_dir / "runtime.engine").write_bytes(b"e")
+            (cache_dir / "original.onnx").write_bytes(b"source")
+            (cache_dir / "private").mkdir()
+            (cache_dir / "private/keep.txt").write_bytes(b"keep")
             offline = cache_dir / "offline"
             offline.mkdir()
             (offline / "manifest.json").write_text("{}", encoding="utf-8")
@@ -81,6 +85,8 @@ class TrtWarmupProcessTests(unittest.TestCase):
 
             self.assertFalse((cache_dir / "manifest.json").exists())
             self.assertFalse((cache_dir / "runtime.engine").exists())
+            self.assertEqual((cache_dir / "original.onnx").read_bytes(), b"source")
+            self.assertEqual((cache_dir / "private/keep.txt").read_bytes(), b"keep")
             self.assertTrue((offline / "manifest.json").exists())
             self.assertTrue((matanyone / "manifest.json").exists())
 
@@ -101,8 +107,21 @@ class TrtWarmupProcessTests(unittest.TestCase):
             copied = _copy_rvm_shared_1024_artifacts(source_cache, target_cache, source_model)
 
             self.assertGreaterEqual(copied, 4)
-            self.assertTrue(_rvm_shared_1024_artifacts_available(target_cache, source_model))
+            self.assertTrue((target_cache / "runtime.engine").exists())
             self.assertTrue((target_cache / "runtime.profile").exists())
+
+    def test_rvm_fallback_during_first_inference_is_not_success(self) -> None:
+        session = Mock()
+        session.get_inputs.return_value = []
+        session.get_outputs.return_value = []
+        session.get_providers.side_effect = [["TensorrtExecutionProvider"], ["CUDAExecutionProvider"]]
+        with (
+            patch("onnxruntime.InferenceSession", return_value=session),
+            patch("pipeline.matting._provider_config", return_value=[]),
+            self.assertRaisesRegex(RuntimeError, "fallback during RVM batch=2"),
+        ):
+            _run_static_shape(Path("test.onnx"), 2, 16, .5)
+        session.run.assert_called_once()
 
 
 def _dim_params(value_info) -> list[str]:

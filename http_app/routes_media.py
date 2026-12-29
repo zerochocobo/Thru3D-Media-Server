@@ -106,9 +106,6 @@ from config import (
     PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT,
     RUNTIME_CACHE_DIR,
     SI_PROGRESSIVE_ENABLED,
-    TWO_DVR_HOLE_FILL,
-    TWO_DVR_MODEL,
-    TWO_DVR_STRENGTH,
     DEBUG_LOGS,
     DECODE_MAX_SIDE,
     LIVE_REQUEST_HEADER_DUMP,
@@ -120,6 +117,7 @@ from config import (
 )
 from dlna.profiles import passthrough_dlna_pn, passthrough_frame_rate
 from media_library import safe_resolve_path
+from http_app.vmp4_frames import Vmp4FramesFiller as _Vmp4FramesFiller
 from http_app.si_stream import DEFAULT_CHUNK_SIZE, get_si_stream_service, iter_si_mpegts, parse_range_header
 from pipeline.ffmpeg_io import FFMPEG, probe_cached
 from pipeline.passthrough_vmp4_slot import (
@@ -175,13 +173,14 @@ from utils.runtime_dll_paths import apply_runtime_dll_paths
 from utils.runtime_settings import get_light_match
 from utils.subprocess_hidden import hidden_subprocess_kwargs
 from utils.mkv_cues import probe_mkv_cues
-from utils.offline_outputs import has_offline_two_dvr_output, is_internal_intermediate_name, matches_offline_output_for_source, matches_offline_two_dvr_output_for_source
+from utils.offline_outputs import is_internal_intermediate_name, matches_offline_output_for_source
+from utils.two_dvr_manifest import current_two_dvr_target, manifest_path, reusable_two_dvr_output
 from utils.subtitles import (
     caption_url, find_external_subtitles, is_subtitle_path,
     preferred_subtitle, subtitle_response_mime,
 )
 from utils.video_metadata import probe_video_metadata, select_backend
-from utils.vr_naming import has_vr_filename_marker, is_half_equirectangular_source, offline_passthrough_stem, two_dvr_stem
+from utils.vr_naming import has_vr_filename_marker, is_half_equirectangular_source, offline_passthrough_stem
 
 log = get("media")
 router = APIRouter()
@@ -1959,7 +1958,7 @@ def _vmp4_mode_candidate_stems(path: Path, output_mode: str, info) -> list[str]:
     if mode == "alpha":
         stems.append(offline_passthrough_stem(path.stem, "alpha", width, height))
     elif mode == "two_dvr":
-        stems.append(two_dvr_stem(path.stem))
+        stems.append(current_two_dvr_target(path).stem)
     else:
         stems.append(offline_passthrough_stem(path.stem, "green", width, height))
         stems.append(f"{path.stem}_passthrough")
@@ -1977,6 +1976,8 @@ def _vmp4_expected_cache_target(path: Path, output_mode: str, info) -> Path | No
 
 def _vmp4_mode_candidate(path: Path, output_mode: str, info) -> Path | None:
     mode = (output_mode or "green").lower()
+    if mode == "two_dvr":
+        return reusable_two_dvr_output(path)
     seen: set[Path] = set()
     for stem in _vmp4_mode_candidate_stems(path, output_mode, info):
         candidate = path.with_name(f"{stem}.mp4")
@@ -1994,16 +1995,11 @@ def _vmp4_mode_candidate(path: Path, output_mode: str, info) -> Path | None:
             continue
         if _vmp4_cache_candidate_ignored(candidate):
             continue
-        stem_l = candidate.stem.lower()
-        if mode == "two_dvr":
-            if matches_offline_two_dvr_output_for_source(path, candidate):
-                return candidate
-        elif mode == "alpha":
-            if matches_offline_output_for_source(path, candidate) and "alpha" in stem_l:
-                return candidate
-        else:
-            if matches_offline_output_for_source(path, candidate) and "alpha" not in stem_l:
-                return candidate
+        if candidate.stem.lower().endswith("_alpha") != (mode == "alpha"):
+            continue
+        if (matches_offline_output_for_source(path, candidate, full_only=True)
+                and candidate.is_file() and safe_resolve_path(candidate) != safe_resolve_path(path)):
+            return candidate
     return None
 
 
@@ -2116,11 +2112,13 @@ def _vmp4_build_command(
             "--projection",
             "flat3d",
             "--model",
-            str(TWO_DVR_MODEL),
+            str(config.TWO_DVR_MODEL),
             "--hole-fill",
-            str(TWO_DVR_HOLE_FILL),
+            str(config.TWO_DVR_HOLE_FILL),
+            "--eye-distance",
+            str(config.TWO_DVR_EYE_DISTANCE_MM),
             "--strength",
-            f"{float(TWO_DVR_STRENGTH):g}",
+            str(config.TWO_DVR_STRENGTH),
             "--max-side",
             str(PASSTHROUGH_SEEK_VMP4_BUILD_TWO_DVR_MAX_SIDE),
             "--provider",
@@ -2225,7 +2223,11 @@ def _vmp4_build_worker(key: str) -> None:
             log_fh.write(f"\n[vmp4-cache] rc={rc}\n")
         if rc == 0 and build.temp_target.is_file():
             build.target.parent.mkdir(parents=True, exist_ok=True)
+            if build.mode == "two_dvr" and not manifest_path(build.temp_target).is_file():
+                raise RuntimeError("2D->3D cache manifest missing")
             os.replace(build.temp_target, build.target)
+            if build.mode == "two_dvr":
+                os.replace(manifest_path(build.temp_target), manifest_path(build.target))
             shutil.rmtree(build.work_dir, ignore_errors=True)
         elif rc == 0:
             failure = f"output missing: {build.temp_target}"
@@ -2285,6 +2287,8 @@ def _vmp4_schedule_cache_build(
     if mode not in set(PASSTHROUGH_SEEK_VMP4_BUILD_MODES):
         return _vmp4_disabled_build_view("mode-disabled", target)
     if target.is_file() and not force:
+        if mode == "two_dvr" and reusable_two_dvr_output(path) != target:
+            return _vmp4_disabled_build_view("incompatible-offline-output", target)
         return _Vmp4CacheBuildView(state="ready", target=target)
     bitrate = (
         _vmp4_two_dvr_build_bitrate(info, total, mode, observed_cache_size)
@@ -3609,34 +3613,6 @@ def _seek_vmp4_slot_response(
 
 # --- slot_frames backend: frame-level layout, real fps, background GOP build ---
 
-from pipeline.passthrough_vmp4_slot import _write_bytes_atomic as _vmp4_write_bytes_atomic
-
-
-@dataclass
-class _Vmp4FramesFiller:
-    """A persistent forward streaming-encode run that fills per-frame files.
-
-    Instead of rebuilding the PyNv pipeline per GOP (setup dominated -> ~10fps),
-    one filler sets up decoder/encoder/matter once and streams frames in order at
-    live throughput, writing frame_XXXXXX.bin as it goes. A seek far beyond the
-    write cursor (or before the run's start) restarts the filler at that point.
-    """
-    digest: str
-    cache_dir: Path
-    output_mode: str
-    start_frame: int = 0
-    cursor: int = 0          # next frame index this run will write
-    state: str = "running"   # running | done | stopped | failed
-    reason: str = ""
-    started_at: float = 0.0
-    first_frame_at: float = 0.0   # when this run wrote its first frame
-    last_hit_at: float = 0.0      # last time a request was served from its range
-    stop_event: threading.Event = dataclass_field(default_factory=threading.Event)
-    # Set when the worker has exited and released its Matter, so a replacement
-    # knows when the pool slot is actually free.
-    done_event: threading.Event = dataclass_field(default_factory=threading.Event)
-
-
 # Minimum seconds between filler repositions. Players open several concurrent
 # range connections at different offsets; without this debounce each one's
 # ensure_filler would kill+restart the single filler at its own offset, so it
@@ -3935,42 +3911,17 @@ def _vmp4_frames_digest(path: Path, layout: PassthroughVmp4FramesLayout, output_
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
-def _vmp4_frames_ready_payloads(cache_dir: Path) -> dict[int, Path]:
-    res: dict[int, Path] = {}
-    try:
-        for name in os.listdir(cache_dir):
-            if name.startswith("frame_") and name.endswith(".bin"):
-                try:
-                    idx = int(name[6:-4])
-                except ValueError:
-                    continue
-                res[idx] = cache_dir / name
-    except OSError:
-        pass
-    return res
-
-
-def _vmp4_frames_gop_ready(layout: PassthroughVmp4FramesLayout, gop_index: int, ready: dict[int, Path]) -> bool:
-    indices = layout.gop_frame_indices(gop_index)
-    return bool(indices) and all(i in ready for i in indices)
-
-
-def _vmp4_frames_first_frame_of_gop(layout: PassthroughVmp4FramesLayout, gop_index: int) -> int:
-    indices = layout.gop_frame_indices(gop_index)
-    return int(indices[0]) if indices else 0
-
-
 def _vmp4_frames_served_end(
     layout: PassthroughVmp4FramesLayout,
-    ready: dict[int, Path],
+    ready: range,
     start_byte: int,
     req_end: int,
 ) -> int:
     """Last inclusive byte serveable from already-built frames at ``start_byte``.
 
     Returns -1 if the frame at ``start_byte`` is not built yet. Bounding a 206 to
-    this extent means every byte we promise (Content-Length) is on disk, so the
-    body never blocks mid-stream and can never come up short of Content-Length.
+    this extent gives the already available prefix before the streaming span
+    and encoder lead limits are applied.
     """
     start_idx = vmp4_frame_index_for_offset(layout, int(start_byte))
     if start_idx is None:
@@ -4064,21 +4015,15 @@ def _vmp4_frames_filler_worker(
                 break
             fr = layout.frames[idx]
             payload = hevc_annexb_to_length_prefixed_sample(au, nal_length_size=layout.nal_length_size)
-            target = filler.cache_dir / f"frame_{idx:06d}.bin"
-            if not target.exists():
-                if len(payload) > fr.budget:
-                    # Should be rare with CBR; clamp to the budget (one corrupt
-                    # frame -> brief glitch) rather than leaving a permanent hole
-                    # that 503s the whole GOP forever.
-                    log.warning(
-                        "passthrough_seek VMP4 frames oversize idx=%d %d>%d (clamped)",
-                        idx, len(payload), fr.budget,
-                    )
-                    payload = payload[: fr.budget]
-                _vmp4_write_bytes_atomic(target, payload)
-            if not filler.first_frame_at:
-                filler.first_frame_at = time.time()
-            filler.cursor = idx + 1
+            if len(payload) > fr.budget:
+                log.warning(
+                    "passthrough_seek VMP4 frames oversize idx=%d %d>%d (clamped)",
+                    idx, len(payload), fr.budget,
+                )
+                payload = payload[: fr.budget]
+            if not filler.publish(payload):
+                filler.state = "stopped"
+                return
             idx += 1
         if filler.stop_event.is_set():
             # Cancelled during setup or between frames: the generator returns
@@ -4087,25 +4032,17 @@ def _vmp4_frames_filler_worker(
             # and the player would be served filler for the rest of the run.
             filler.state = "stopped"
             return
-        # Reaching here means the encode generator ran dry rather than being
-        # preempted (a stop request returns above). frame_count comes from
-        # duration*fps and can overshoot what the decoder actually yields - one
-        # frame short is normal - so the trailing samples would never be written
-        # and their GOP would never count as ready. Every request for that GOP
-        # then restarted the filler, forever: a 6s 8K pipeline rebuild on a loop,
-        # and a 503 for anyone playing to the end of the title. Leave
-        # zero-length payloads instead; the range iterator serves those samples
-        # as filler, which is what they are.
-        for missing in range(idx, layout.frame_count):
-            tail_target = filler.cache_dir / f"frame_{missing:06d}.bin"
-            if not tail_target.exists():
-                _vmp4_write_bytes_atomic(tail_target, b"")
+        # Rounded duration can overestimate the decoder's frame count slightly.
+        # Keep the virtual offsets stable, subject to the same read-ahead limit.
+        for _ in range(idx, layout.frame_count):
+            if not filler.publish(b""):
+                filler.state = "stopped"
+                return
         if idx < layout.frame_count:
             log.info(
                 "passthrough_seek VMP4 frames filler ran dry at %d/%d; %d trailing samples left as filler",
                 idx, layout.frame_count, layout.frame_count - idx,
             )
-        filler.cursor = layout.frame_count
         filler.state = "done"
     except Exception as exc:
         filler.state = "failed"
@@ -4116,32 +4053,35 @@ def _vmp4_frames_filler_worker(
         )
     finally:
         release_matter(matter)
-        filler.done_event.set()
+        filler.finish()
+        if filler.state == "done" and _vmp4_frames_fillers.get(filler.digest) is filler:
+            filler.wait_until_idle()
+        with _vmp4_frames_lock:
+            if _vmp4_frames_fillers.get(filler.digest) is filler:
+                _vmp4_frames_fillers.pop(filler.digest)
+            filler.stop()
 
 
 def _vmp4_frames_ensure_filler(
     layout: PassthroughVmp4FramesLayout,
-    cache_dir: Path,
     digest: str,
     output_mode: str,
-    gop_index: int,
+    frame_index: int,
+    reader: object | None = None,
 ) -> _Vmp4FramesFiller | None:
     if not PASSTHROUGH_SEEK_VMP4_SLOT_BUILD_PLACEHOLDER:
         return None
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    need_frame = _vmp4_frames_first_frame_of_gop(layout, gop_index)
     lead = _vmp4_frames_lead_frames(layout)
     now = time.time()
     with _vmp4_frames_lock:
         filler = _vmp4_frames_fillers.get(digest)
-        covered = (
-            filler is not None
-            and filler.state == "running"
-            and filler.start_frame <= need_frame <= filler.cursor + lead
-        )
-        if covered:
-            filler.last_hit_at = now
-            return filler
+        if filler is not None and not filler.stop_event.is_set():
+            ready = filler.available()
+            if frame_index in ready or (
+                filler.state == "running" and ready.start <= frame_index <= ready.stop + lead
+            ):
+                if reader is None or filler.reserve(reader, frame_index):
+                    return filler
         # Debounce: a running filler that simply hasn't reached this GOP yet keeps
         # running (the request waits/503s and retries) until the cooldown lapses.
         # This stops concurrent probes at different offsets from ping-ponging the
@@ -4149,7 +4089,7 @@ def _vmp4_frames_ensure_filler(
         # while something is still reading from where the filler is: a genuine
         # seek leaves it with no readers, and then it must move at once or the
         # player waits out its timeout on a position nobody is producing.
-        if filler is not None and filler.state == "running":
+        if filler is not None and filler.state == "running" and not filler.stop_event.is_set():
             # A seek is not a competing probe and must not wait the debounce out.
             # The debounce exists for connections the player opens AHEAD of
             # itself, which are always close by; a request thousands of frames
@@ -4162,8 +4102,8 @@ def _vmp4_frames_ensure_filler(
             # allowed to move - the bulk of the stall where the player still
             # shows the previous picture.
             seeked_away = (
-                need_frame < filler.start_frame
-                or need_frame > filler.cursor + 2 * lead
+                frame_index < filler.available().start
+                or frame_index > filler.cursor + 2 * lead
             )
             followed = (
                 not seeked_away
@@ -4174,40 +4114,32 @@ def _vmp4_frames_ensure_filler(
             else:
                 hold, since = _VMP4_FRAMES_RESTART_COOLDOWN, filler.started_at
             if followed and (now - since) < hold:
-                return filler
-        # (Re)start a forward filler at the requested GOP. Already-written frame
-        # files from earlier runs stay valid; the worker skips existing files.
+                if reader is None or filler.reserve(reader, frame_index):
+                    return filler
+        # A missing frame behind the window must be regenerated from its IDR.
+        # Bound completed windows too, even when browsing many short titles.
         predecessor = None
-        if filler is not None and filler.state == "running":
-            filler.stop_event.set()
+        if filler is not None:
+            filler.stop()
             predecessor = filler
-        # Runs for OTHER titles are not stopped by the reposition above; without
-        # this they keep encoding to the end of a title nobody is watching and
-        # hold their Matter, so the pool runs out and the next title never
-        # starts. Retire the least recently read ones down to the limit.
-        others = [
-            (d, f) for d, f in _vmp4_frames_fillers.items()
-            if d != digest and f.state == "running"
-        ]
-        if others:
-            others.sort(key=lambda item: item[1].last_hit_at or item[1].started_at)
-            for other_digest, other in others[: max(0, len(others) - (PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_ACTIVE - 1))]:
-                other.stop_event.set()
-                log.info(
-                    "passthrough_seek VMP4 frames retiring idle filler: digest=%s idle=%.1fs",
-                    other_digest[:8], now - (other.last_hit_at or other.started_at),
-                )
-                if predecessor is None:
-                    predecessor = other
+        others = sorted(
+            (f for d, f in _vmp4_frames_fillers.items() if d != digest),
+            key=lambda f: f.last_hit_at or f.started_at,
+        )
+        for other in others[:max(0, len(others) + 1 - PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_ACTIVE)]:
+            _vmp4_frames_fillers.pop(other.digest)
+            other.stop()
+            if predecessor is None:
+                predecessor = other
         new = _Vmp4FramesFiller(
             digest=digest,
-            cache_dir=cache_dir,
             output_mode=(output_mode or "green").lower(),
-            start_frame=int(need_frame),
-            cursor=int(need_frame),
-            state="running",
+            start_frame=(frame_index // layout.gop_frames) * layout.gop_frames,
+            ahead_frames=max(1, round(layout.fps * 2)),
             started_at=now,
         )
+        if reader is not None:
+            new.reserve(reader, frame_index)
         _vmp4_frames_fillers[digest] = new
         threading.Thread(
             target=_vmp4_frames_filler_worker,
@@ -4218,184 +4150,48 @@ def _vmp4_frames_ensure_filler(
         return new
 
 
-def _vmp4_frames_wait_gop(
+def _vmp4_frames_stream(
     layout: PassthroughVmp4FramesLayout,
-    cache_dir: Path,
-    digest: str,
-    gop_index: int,
-    output_mode: str,
-    timeout_sec: float,
-) -> tuple[bool, dict[int, Path], _Vmp4FramesFiller | None]:
-    deadline = time.time() + max(0.0, float(timeout_sec or 0.0))
-    filler: _Vmp4FramesFiller | None = None
-    while True:
-        ready = _vmp4_frames_ready_payloads(cache_dir)
-        if _vmp4_frames_gop_ready(layout, gop_index, ready):
-            return True, ready, filler
-        filler = _vmp4_frames_ensure_filler(layout, cache_dir, digest, output_mode, gop_index)
-        now = time.time()
-        if filler is None or filler.state == "failed" or now >= deadline:
-            return False, ready, filler
-        time.sleep(min(0.05, max(0.001, deadline - now)))
-
-
-def _vmp4_frames_streaming(body, digest: str):
-    """Mark the run as being read while its bytes are going out.
-
-    Whether a filler may be repositioned turns on how recently a request landed
-    inside the range it covers, but that was only recorded when a request
-    ARRIVED. Once a reply started streaming nothing touched it again, so about
-    _VMP4_FRAMES_FOLLOW_WINDOW into playback the run looked abandoned and the
-    player's next connection - opened ahead, as they do - was free to drag it
-    elsewhere. The reply being read at that moment lost its producer mid-stream:
-    picture for a second or two after a seek, then nothing.
-    """
-    for chunk in body:
-        filler = _vmp4_frames_fillers.get(digest)
-        if filler is not None:
-            filler.last_hit_at = time.time()
-        yield chunk
-
-
-def _vmp4_frames_body_waiter(cache_dir: Path, timeout: float, digest: str):
-    """Callback letting a response body block on a frame the encoder owes it.
-
-    Giving up produces a lone filler-data NAL - an access unit with no VCL NAL,
-    which no conforming decoder accepts - so this waits as long as the run is
-    still producing rather than padding after a short deadline. It returns None
-    (and the caller emits filler) only when the run has stopped or failed, where
-    the frame is genuinely never coming.
-    """
-    if timeout <= 0:
-        return None
-
-    def wait(index: int) -> Path | None:
-        target = cache_dir / f"frame_{int(index):06d}.bin"
-        deadline = time.time() + timeout
-        while True:
-            if target.exists():
-                return target
-            filler = _vmp4_frames_fillers.get(digest)
-            if filler is None or filler.state != "running":
-                return None
-            if time.time() >= deadline:
-                log.warning(
-                    "passthrough_seek VMP4 frames body wait exhausted: frame=%d after %.1fs",
-                    index, timeout,
-                )
-                return None
-            time.sleep(0.02)
-
-    return wait
-
-
-def _vmp4_frames_wait_frame(
-    layout: PassthroughVmp4FramesLayout,
-    cache_dir: Path,
-    digest: str,
-    frame_index: int,
-    output_mode: str,
-    timeout_sec: float,
-    want_frames: int = 1,
-) -> tuple[bool, dict[int, Path], _Vmp4FramesFiller | None]:
-    """Wait for a contiguous run of frames from ``frame_index``.
-
-    A 206 is trimmed to whatever contiguous prefix is built, so waiting for the
-    whole GOP is unnecessary - but waiting for just one frame is too little. A
-    player that has just seeked then receives a fraction of a second of video,
-    plays it, finds nothing after it and moves to the next item. Asking for a
-    GOP's worth of frames costs about a second and answers with a few MB.
-    """
-    deadline = time.time() + max(0.0, float(timeout_sec or 0.0))
-    gop_index = layout.frames[frame_index].gop_index if 0 <= frame_index < len(layout.frames) else 0
-    need = max(1, int(want_frames or 1))
-    filler: _Vmp4FramesFiller | None = None
-    while True:
-        ready = _vmp4_frames_ready_payloads(cache_dir)
-        run, idx = 0, frame_index
-        while idx < layout.frame_count and idx in ready and run < need:
-            run += 1
-            idx += 1
-        # Short of `need` only because the title ends there is still enough.
-        if run >= need or (run > 0 and idx >= layout.frame_count):
-            return True, ready, filler
-        filler = _vmp4_frames_ensure_filler(layout, cache_dir, digest, output_mode, gop_index)
-        now = time.time()
-        if filler is None or filler.state == "failed" or now >= deadline:
-            return run > 0, ready, filler
-        # A filler only ever encodes forward. If another request has since
-        # repositioned it past (or away from) this frame, nothing will ever
-        # produce it and waiting here is waiting forever - answer with whatever
-        # exists. Players that fire two requests at one offset and then a third
-        # slightly later (OPlayer does) otherwise leave the first two hanging.
-        if filler.state == "running" and filler.start_frame > frame_index:
-            log.info(
-                "passthrough_seek VMP4 frames wait abandoned: frame=%d filler_start=%d",
-                frame_index, filler.start_frame,
-            )
-            return run > 0, ready, filler
-        time.sleep(min(0.05, max(0.001, deadline - now)))
-
-
-def _iter_vmp4_frames_ready_stream(
-    layout: PassthroughVmp4FramesLayout,
-    cache_dir: Path,
-    digest: str,
-    output_mode: str,
-    start: int,
-    end_inclusive: int,
+    response_range: ByteRange,
+    filler: _Vmp4FramesFiller,
+    reader: object,
     *,
-    chunk_size: int,
-    wait_timeout: float,
-    rid: int = 0,
+    ranged: bool,
 ):
-    """Stream frame bytes, building/waiting each GOP before it is emitted.
+    """Consume one frame at a time. A seek must not redirect an old response."""
+    timeout = (PASSTHROUGH_SEEK_VMP4_FRAMES_BODY_FRAME_WAIT if ranged
+               else PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT)
 
-    This is the realtime background-encode-ahead behaviour: as the player pulls
-    bytes the stream ensures the current GOP is built (and prefetches ahead via
-    _vmp4_frames_wait_gop) instead of emitting placeholder bytes. Runs inside the
-    StreamingResponse threadpool, so the per-GOP waits do not block the loop.
-    """
-    cursor = max(0, int(start))
-    stop = min(max(0, int(end_inclusive)), max(0, layout.total_size - 1))
-    if cursor > stop:
-        return
-    init_end = len(layout.init)
-    if cursor < init_end:
-        init_stop = min(stop, init_end - 1)
-        yield layout.init[cursor : init_stop + 1]
-        cursor = init_stop + 1
-    if cursor > stop:
-        return
-    start_idx = vmp4_frame_index_for_offset(layout, cursor)
-    if start_idx is None:
-        start_idx = 0
-    last_gop = -1
-    ready: dict[int, Path] = {}
-    for fr in layout.frames[start_idx:]:
-        frame_end = fr.offset + fr.budget
-        if frame_end <= cursor:
-            continue
-        if fr.offset > stop:
-            break
-        if fr.gop_index != last_gop:
-            ok, ready, _build = _vmp4_frames_wait_gop(
-                layout, cache_dir, digest, fr.gop_index, output_mode, wait_timeout
-            )
-            last_gop = fr.gop_index
-            if not ok:
-                log.warning(
-                    "passthrough_seek[%d] VMP4 frames stream wait failed: gop=%d at byte=%d",
-                    rid, fr.gop_index, cursor,
-                )
-                return
-        sub_end = min(stop, frame_end - 1)
+    def wait(index: int) -> bytes | None:
+        nonlocal filler
+        payload = filler.read(reader, index, timeout)
+        if payload is None and filler.reason == "idle":
+            # A player can pause mid-response for longer than the idle limit.
+            # Resume from the previous IDR only if no seek has taken over.
+            with _vmp4_frames_lock:
+                if not _vmp4_frames_fillers or (
+                    len(_vmp4_frames_fillers) == 1 and _vmp4_frames_fillers.get(filler.digest) is filler
+                ):
+                    resumed = _vmp4_frames_ensure_filler(layout, filler.digest, filler.output_mode, index, reader)
+                    if resumed:
+                        filler = resumed
+            if filler.reason != "idle":
+                payload = filler.read(reader, index, timeout)
+        if payload is None and not ranged:
+            # A chunked stream can end cleanly when superseded. A 206 still
+            # owes its advertised length, so retain its placeholder fallback.
+            raise EOFError
+        return payload
+
+    try:
         yield from iter_vmp4_frames_range(
-            layout, cursor, sub_end, chunk_size=chunk_size, payload_paths=ready
+            layout, response_range.start, response_range.end,
+            chunk_size=DEFAULT_CHUNK_SIZE, wait_for_frame=wait,
         )
-        cursor = sub_end + 1
-        if cursor > stop:
-            return
+    except EOFError:
+        return
+    finally:
+        filler.release_reader(reader)
 
 
 def _vmp4_frames_cap_to_reach(
@@ -4474,7 +4270,6 @@ def _seek_vmp4_frames_response(
         return Response(status_code=416, headers=eh)
 
     digest = _vmp4_frames_digest(path, layout, mode)
-    cache_dir = RUNTIME_CACHE_DIR / "vmp4_frames" / digest
     response_range = byte_range or ByteRange(start=0, end=max(0, total - 1), total=total)
     # "bytes=0-" is answered like a static file would answer it: 206 with a full
     # Content-Range, so the player learns the total size. Serving it as a 200
@@ -4503,8 +4298,8 @@ def _seek_vmp4_frames_response(
         )
     headers["X-Passthrough-VMP4-Moov-Size"] = str(layout.moov_size)
     headers["X-Passthrough-VMP4-Cache"] = digest
+    headers["X-Passthrough-VMP4-Frames-Storage"] = "memory"
 
-    ready: dict[int, Path] = _vmp4_frames_ready_payloads(cache_dir)
     if mode == "superres" and not seek_supported_target(RTX_VSR_TARGET_HEIGHT):
         # Only native 1x SuperRes is offered as a virtual file; anything else
         # belongs to the live chapter container and must not be half-served.
@@ -4542,17 +4337,23 @@ def _seek_vmp4_frames_response(
     # a player give up before the first frame. Serve any such probe straight
     # from the layout - real bytes where we have them, filler where we do not.
     probe = _vmp4_frames_probe_range(layout, response_range, ranged=status_code == 206)
+    current = _vmp4_frames_fillers.get(digest)
+    if probe == "tail" and current and start_idx is not None and current.follows_playback(start_idx):
+        # The last small sequential range can still be waiting on real frames.
+        probe = ""
+    if start_idx is None and response_range.start >= layout.mdat_payload_start:
+        # The last interleaved audio block needs only a source-file read.
+        probe = "audio"
     if probe:
         headers["X-Passthrough-VMP4-Frames-Probe"] = probe
         headers["X-Passthrough-VMP4-Frames-Gop-Index"] = str(gop_index)
-        ready = _vmp4_frames_ready_payloads(cache_dir)
         log.info(
             "passthrough_seek[%d] VMP4 frames probe (%s): range=%r len=%d",
             rid, probe, range_header, response_range.length,
         )
         body = iter_vmp4_frames_range(
             layout, response_range.start, response_range.end,
-            chunk_size=DEFAULT_CHUNK_SIZE, payload_paths=ready,
+            chunk_size=DEFAULT_CHUNK_SIZE, wait_for_frame=current.peek if current else None,
         )
         headers["Content-Length"] = str(response_range.length)
         if status_code == 206:
@@ -4561,32 +4362,33 @@ def _seek_vmp4_frames_response(
             headers.pop("Content-Range", None)
         return StreamingResponse(body, status_code=status_code, headers=headers, media_type="video/mp4")
 
+    # Wait only for the opening sample. Waiting for an entire GOP can deadlock
+    # when its encoded bytes exceed the bounded window. Both 200 and 206 bodies
+    # wait for subsequent samples as they actually consume them.
     t_wait0 = time.time()
-    if status_code == 206 and start_idx is not None:
-        # Ranged: the body is trimmed to the built prefix anyway, so one frame is
-        # enough to answer. Whole-GOP waits belong to the chunked path below.
-        ok, ready, build = _vmp4_frames_wait_frame(
-            layout, cache_dir, digest, start_idx, mode,
-            PASSTHROUGH_SEEK_VMP4_FRAMES_RANGED_WAIT,
-            want_frames=PASSTHROUGH_SEEK_VMP4_FRAMES_PREBUFFER_FRAMES or 1,
-        )
-        if not ok and build is not None and build.state == "running":
-            # The encoder is working towards this position but has not reached
-            # it. Answering 503 makes a player abandon the item; answer with
-            # filler for the part that is not encoded and let it keep playing
-            # while the encoder closes the gap.
+    index = start_idx if start_idx is not None else 0
+    reader = object()
+    build = _vmp4_frames_ensure_filler(layout, digest, mode, index, reader)
+    ok = False
+    if build is not None:
+        ranged_frame = status_code == 206 and start_idx is not None
+        timeout = (PASSTHROUGH_SEEK_VMP4_FRAMES_RANGED_WAIT if ranged_frame
+                   else PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT)
+        count = PASSTHROUGH_SEEK_VMP4_FRAMES_PREBUFFER_FRAMES if ranged_frame else 1
+        count = min(max(1, count), layout.frame_count - index, build.ahead_frames + 1, build.max_frames)
+        ok = build.read(reader, index, timeout, count) is not None
+        if not ok and ranged_frame and build.state == "running" and not build.stop_event.is_set():
+            # Allow the body to wait for the encoder during a cold seek.
             ok = True
-    else:
-        ok, ready, build = _vmp4_frames_wait_gop(
-            layout, cache_dir, digest, gop_index, mode, PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT
-        )
     headers["X-Passthrough-VMP4-Frames-Gop-Index"] = str(gop_index)
     headers["X-Passthrough-VMP4-Frames-Wait-Ready"] = "1" if ok else "0"
     if build is not None:
         headers["X-Passthrough-VMP4-Frames-Build"] = build.state
         if build.reason:
             headers["X-Passthrough-VMP4-Frames-Build-Reason"] = _header_safe_text(build.reason)
-    if not ok:
+    if not ok or build is None:
+        if build is not None:
+            build.release_reader(reader)
         eh = dict(headers)
         eh["X-Passthrough-VMP4-Phase"] = "frames-gop-not-ready"
         eh["Retry-After"] = "1"
@@ -4599,12 +4401,9 @@ def _seek_vmp4_frames_response(
         return Response("VMP4 frames GOP not ready", status_code=503, headers=eh, media_type="text/plain")
 
     if status_code == 206:
-        # Serve only the already-built contiguous prefix so Content-Length is
-        # exact and the body never blocks mid-stream (which previously raised
-        # "Response content shorter than Content-Length"). The player re-requests
-        # the next byte range; the filler keeps building ahead.
+        ready = build.available()
         served_end = _vmp4_frames_served_end(layout, ready, response_range.start, response_range.end)
-        if build is not None and build.state == "running":
+        if build.state == "running":
             # A reply is not limited to what is already encoded. Trimming it there
             # made a seek into un-encoded ground answer with whatever few MB
             # existed - 7.9 MB where the same player had been receiving 50 MB per
@@ -4625,7 +4424,7 @@ def _seek_vmp4_frames_response(
                     response_range.start + PASSTHROUGH_SEEK_VMP4_FRAMES_MIN_SPAN_BYTES - 1,
                 ),
             )
-        if build is not None and build.state == "running" and PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_SPAN_BYTES > 0:
+        if build.state == "running" and PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_SPAN_BYTES > 0:
             served_end = max(
                 served_end,
                 min(
@@ -4640,6 +4439,7 @@ def _seek_vmp4_frames_response(
             )
         served_end = _vmp4_frames_cap_to_reach(layout, build, response_range.start, served_end)
         if served_end < response_range.start:
+            build.release_reader(reader)
             eh = dict(headers)
             eh["X-Passthrough-VMP4-Phase"] = "frames-gop-not-ready"
             eh["Retry-After"] = "1"
@@ -4653,21 +4453,10 @@ def _seek_vmp4_frames_response(
             "passthrough_seek[%d] VMP4 frames 206: gop=%d range=%r content_range=%s",
             rid, gop_index, range_header, headers.get("Content-Range"),
         )
-        body = iter_vmp4_frames_range(
-            layout, response_range.start, response_range.end,
-            chunk_size=DEFAULT_CHUNK_SIZE, payload_paths=ready,
-            wait_for_frame=_vmp4_frames_body_waiter(
-                cache_dir, PASSTHROUGH_SEEK_VMP4_FRAMES_BODY_FRAME_WAIT, digest
-            ),
-        )
-        return StreamingResponse(
-            _vmp4_frames_streaming(body, digest),
-            status_code=206, headers=headers, media_type="video/mp4",
-        )
+        body = _vmp4_frames_stream(layout, response_range, build, reader, ranged=True)
+        return StreamingResponse(body, status_code=206, headers=headers, media_type="video/mp4")
 
-    # No-Range / zero-open playback: stream chunked (no Content-Length, like the
-    # live path) and block per GOP as needed. Without a declared length the body
-    # can stall when the encoder is briefly behind without erroring.
+    # No Range: stream the complete interleaved video and audio in file order.
     headers.pop("Content-Length", None)
     headers.pop("Content-Range", None)
     log.info(
@@ -4675,13 +4464,7 @@ def _seek_vmp4_frames_response(
         rid, mode, headers.get("X-Passthrough-VMP4-Output-Size"), total,
         layout.frame_count, layout.fps, range_header,
     )
-    body = _iter_vmp4_frames_ready_stream(
-        layout, cache_dir, digest, mode,
-        response_range.start, response_range.end,
-        chunk_size=DEFAULT_CHUNK_SIZE,
-        wait_timeout=PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT,
-        rid=rid,
-    )
+    body = _vmp4_frames_stream(layout, response_range, build, reader, ranged=False)
     return StreamingResponse(body, status_code=200, headers=headers, media_type="video/mp4")
 
 
@@ -4735,6 +4518,9 @@ def _seek_headers(
         headers["TimeSeekRange.dlna.org"] = f"npt={start_npt}-{end_npt}/{end_npt}"
         headers["availableSeekRange.dlna.org"] = f"1 npt=0.000-{end_npt}"
         headers["X-AvailableSeekRange.dlna.org"] = f"1 npt=0.000-{end_npt}"
+    # Same sidecar subtitle header as /media: the virtual file keeps the
+    # source timeline, and header-only clients find captions this way.
+    headers.update(_subtitle_headers_for_video(path))
     return headers
 
 
@@ -5024,7 +4810,7 @@ def _two_dvr_live_block_reason(path: Path, meta) -> str:
     codec = meta.codec
     if not _is_two_d_source(path, codec.width, codec.height):
         return "2D->3D live is only available for 2D source videos"
-    if has_offline_two_dvr_output(path):
+    if reusable_two_dvr_output(path) is not None:
         return "offline 2D->3D output already exists"
     if int(codec.width or 0) > 4096:
         return "2D->3D live source width exceeds 4096px; SBS output would exceed 8K"

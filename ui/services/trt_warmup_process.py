@@ -23,16 +23,17 @@ def _engine_entries(cache_dir: Path, recursive: bool = False) -> list[dict]:
     cache_files = engine_artifact_paths(cache_dir, recursive=recursive)
     for path in sorted(cache_files):
         try:
-            size_mb = round(path.stat().st_size / (1024 * 1024), 1)
+            size = path.stat().st_size
         except OSError:
-            size_mb = 0.0
+            continue
         shape = path.stem
         if recursive:
             try:
                 shape = str(path.relative_to(cache_dir).with_suffix(""))
             except ValueError:
                 pass
-        entries.append({"shape": shape, "size_mb": size_mb, "built_at": _utc_now()})
+        entries.append({"shape": shape, "size_mb": round(size / (1024 * 1024), 1),
+                        "size_bytes": size, "built_at": _utc_now()})
     return entries
 
 
@@ -59,18 +60,8 @@ def _utc_now() -> str:
 
 
 def _clean_cache_dir(cache_dir: Path, preserve_names: set[str] | None = None) -> None:
-    preserve_names = preserve_names or set()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    for path in cache_dir.iterdir():
-        if path.name == "build.log" or path.name in preserve_names:
-            continue
-        if path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-        else:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+    from utils.trt_manifest import remove_cache_files
+    remove_cache_files(cache_dir, preserve_names={"build.log", *(preserve_names or ())})
 
 
 def _copy_file_if_usable(source: Path, target: Path) -> bool:
@@ -112,20 +103,6 @@ def _copy_rvm_shared_1024_artifacts(source_cache: Path, target_cache: Path, sour
         if profile.exists() and _copy_file_if_usable(profile, target_cache / profile.name):
             copied += 1
     return copied
-
-
-def _rvm_shared_1024_artifacts_available(cache_dir: Path, source_model: Path) -> bool:
-    from utils.rvm_static_onnx import static_rvm_model_path
-    from utils.trt_manifest import is_engine_artifact, shape_inferred_model_path
-
-    if not cache_dir.exists():
-        return False
-    required = [
-        shape_inferred_model_path(source_model, cache_dir),
-        static_rvm_model_path(source_model, cache_dir, 1, 1024, 0.5),
-        static_rvm_model_path(source_model, cache_dir, 2, 1024, 0.5),
-    ]
-    return all(path.is_file() for path in required) and any(is_engine_artifact(path) for path in cache_dir.iterdir())
 
 
 def _shape_inferred_model_path(model_path: Path, cache_dir: Path) -> Path:
@@ -219,6 +196,9 @@ def _run_static_shape(model_path: Path, batch: int, input_size: int, downsample:
     for name in [meta.name for meta in session.get_inputs()[1:5]]:
         feed[name] = np.zeros(state_shapes[name], dtype=np.float32)
     session.run([meta.name for meta in session.get_outputs()], feed)
+    active = list(session.get_providers())
+    if active[:1] != ["TensorrtExecutionProvider"]:
+        raise RuntimeError(f"TensorRT fallback during RVM batch={batch} inference: {active}")
 
 
 def _run_matanyone2_step_update(model_path: Path) -> None:
@@ -415,19 +395,12 @@ def main(argv: list[str] | None = None) -> int:
 
         _print_event("STAGE:1:start:Building single-eye engine")
         stage_start = time.perf_counter()
-        reused_shared_1024 = int(args.input_size) == 1024 and float(args.downsample) == 0.5 and _rvm_shared_1024_artifacts_available(cache_dir, source_model_path)
-        if reused_shared_1024:
-            _print_event("INFO:Realtime RVM 1024 cache already available; skipping single-eye TensorRT build")
-        else:
-            _run_static_shape(static_b1_path, 1, int(args.input_size), float(args.downsample))
+        _run_static_shape(static_b1_path, 1, int(args.input_size), float(args.downsample))
         _print_event(f"STAGE:1:done:{int(round(time.perf_counter() - stage_start))}")
 
         _print_event("STAGE:2:start:Building SBS dual-eye engine")
         stage_start = time.perf_counter()
-        if reused_shared_1024:
-            _print_event("INFO:Realtime RVM 1024 cache already available; skipping SBS TensorRT build")
-        else:
-            _run_static_shape(static_b2_path, 2, int(args.input_size), float(args.downsample))
+        _run_static_shape(static_b2_path, 2, int(args.input_size), float(args.downsample))
         _print_event(f"STAGE:2:done:{int(round(time.perf_counter() - stage_start))}")
 
         _print_event("STAGE:3:start:Solidifying runtime cache")

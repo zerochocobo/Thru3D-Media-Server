@@ -98,4 +98,6 @@ if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
 
     for dll_dir in dll_dirs:
         _add_dll_dir(dll_dir)
-    _prepend_path(dll_dirs)
+    # Both the UI and pt_core use shutil.which and spawn FFmpeg helpers.
+    # Prefer the shipped pair even when launched from another working directory.
+    _prepend_path([exe_dir, *dll_dirs])

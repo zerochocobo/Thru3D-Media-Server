@@ -17,12 +17,11 @@ if not exist "%PT_CUDNN_BIN%\cudnn64_9.dll" (
 
 echo Using PT_CUDNN_BIN=%PT_CUDNN_BIN%
 
-python build_exe.py %*
+python build_exe.py --update-package %*
 if errorlevel 1 goto :fail
 
 echo.
 echo Build script completed.
-python make_update_package.py
 pause
 exit /b 0
 

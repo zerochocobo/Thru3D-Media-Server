@@ -15,6 +15,8 @@ from pipeline.seek_effects import RmStage, effect_settings, iter_stage_frames, s
 from tests.test_passthrough_vmp4_frames import _build
 from media_library import MediaLibrary, build_media_roots
 from utils import runtime_settings
+from utils.offline_outputs import matches_offline_two_dvr_output_for_source
+from utils.two_dvr_manifest import conversion_spec, current_two_dvr_target, save_conversion_spec
 
 
 def child(width=1920, height=1080):
@@ -22,6 +24,78 @@ def child(width=1920, height=1080):
         duration=30.0, fps=30.0, width=width, height=height,
         resolution=f"{width}x{height}", backend_verdict="pynv_hevc",
         probe_error="", mkv_needs_fix=False))
+
+
+@pytest.mark.parametrize("suffix", [
+    "_zipdepth_layered_S000000_E000001_3D_LR_Screen",
+    "_zipdepth_stretch_S000000_E000001_3D_LR_Screen",
+    "_zipdepth_stretch_SEG2_S000000_E000003_3D_LR_Screen",
+    "_zipdepth_512_stretch_3D_LR_Screen",
+    "_S000001_3D_LR_Screen",
+    "_2dvr_base_flat3d_LR_SBS",
+    "_3D_LR_Screen",
+])
+def test_offline_exports_do_not_disable_source_playback(tmp_path, suffix):
+    source = tmp_path / "movie.mp4"
+    source.write_bytes(b"source")
+    export = tmp_path / f"movie{suffix}.mp4"
+    export.write_bytes(b"preview")
+    assert matches_offline_two_dvr_output_for_source(source, export)
+    info = child().video
+    meta = SimpleNamespace(codec=info, timing=None, color=None)
+    with (
+        patch.object(routes, "select_backend", return_value=SimpleNamespace(verdict="pynv_hevc")),
+        patch.object(routes, "_probe_live_request_metadata", return_value=(info, meta, "")),
+        patch.object(routes, "PASSTHROUGH_SEEK_VMP4", True),
+        patch.object(routes, "PASSTHROUGH_SEEK_VMP4_BACKEND", "slot_frames"),
+        patch.object(cds, "MEDIA_LIBRARY", MediaLibrary(build_media_roots([tmp_path]))),
+        patch.object(cds, "probe_cached", return_value=info),
+    ):
+        assert routes._vmp4_mode_candidate(source, "two_dvr", info) is None
+        assert not routes._two_dvr_live_block_reason(source, meta)
+        asyncio.run(routes._validate_seek_effect(source, "two_dvr"))
+        assert cds._live_chapter_items(source, "two_dvr")
+        assert cds._live_time_index_items(source, "two_dvr", "index")
+
+
+def test_only_matching_full_export_can_stand_in_for_live(tmp_path, monkeypatch):
+    source = tmp_path / "movie.mp4"
+    source.write_bytes(b"source")
+    target = current_two_dvr_target(source)
+    target.write_bytes(b"stereo")
+    meta = SimpleNamespace(codec=child().video)
+    args = SimpleNamespace(model=config.TWO_DVR_MODEL, hole_fill=config.TWO_DVR_HOLE_FILL,
+                           strength=config.TWO_DVR_STRENGTH, eye_distance=config.TWO_DVR_EYE_DISTANCE_MM,
+                           projection="flat3d", start=0, duration=0)
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    assert routes._vmp4_mode_candidate(source, "two_dvr", None) is None
+    save_conversion_spec(target, conversion_spec(source, args))
+    assert routes._vmp4_mode_candidate(source, "two_dvr", None) == target
+    assert "offline" in routes._two_dvr_live_block_reason(source, meta)
+    assert not cds._two_dvr_dlna_enabled(source, 1920, 1080, [source, target])
+    for field, value in (("strength", args.strength + 0.1), ("duration", 1), ("start", 1),
+                         ("segment", [(0, 1), (2, 3)]), ("hole_fill", "layered")):
+        spec = conversion_spec(source, args)
+        spec["options"][field] = value
+        save_conversion_spec(target, spec)
+        assert routes._vmp4_mode_candidate(source, "two_dvr", None) is None
+        assert cds._two_dvr_dlna_enabled(source, 1920, 1080, [source, target])
+
+
+@pytest.mark.parametrize("mode,suffix", [("green", "passthrough"), ("alpha", "FISHEYE_alpha")])
+def test_cache_file_rejects_partial_exports_even_if_source_contains_alpha(tmp_path, mode, suffix):
+    from utils.offline_outputs import has_offline_passthrough_output
+
+    source = tmp_path / "alpha_movie.mp4"
+    source.write_bytes(b"source")
+    for tag in ("S000001_ALL", "S000000_E000005_5S", "SEG2_S000000_E000005"):
+        (tmp_path / f"alpha_movie_rvm1_{tag}_{suffix}.mp4").write_bytes(b"preview")
+    assert not has_offline_passthrough_output(source)
+    assert routes._vmp4_mode_candidate(source, mode, None) is None
+    full = tmp_path / f"alpha_movie_rvm1_S000000_ALL_{suffix}.mp4"
+    full.write_bytes(b"full")
+    assert has_offline_passthrough_output(source)
+    assert routes._vmp4_mode_candidate(source, mode, None) == full
 
 
 @pytest.mark.parametrize("mode,prefix,width", [("two_dvr", "s3_", 3840),

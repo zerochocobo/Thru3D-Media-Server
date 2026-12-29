@@ -31,7 +31,8 @@ OFFLINE_TWO_DVR_SUFFIXES = (
 OFFLINE_GENERATED_SUFFIXES = OFFLINE_PASSTHROUGH_SUFFIXES + OFFLINE_TWO_DVR_SUFFIXES
 
 _ENGINE_SEGMENT_RE = re.compile(
-    r"_(?:rvm1|rvm|matanyone2m|matanyone2)_(?:s\d{6}(?:_e\d{6})?_(?:all|\d+s|\d+m)|seg\d+_s\d{6}_e\d{6})$",
+    r"_(?:rvm1|rvm|matanyone2m|matanyone2)_(?:(?P<full>s000000_all)|"
+    r"s\d{6}(?:_e\d{6})?_(?:all|\d+s|\d+m)|seg\d+_s\d{6}_e\d{6})$",
     re.IGNORECASE,
 )
 
@@ -41,6 +42,7 @@ _GREEN_FISHEYE_SUFFIX_RE = re.compile(r"_lr_fisheye(?:1[4-9]\d|2[0-7]\d|280)_pas
 # stem and the ``_3D_LR_Screen`` suffix (see offline/two_dvr.py output_path):
 #   ""  |  "_S<hhmmss>"  |  "_S<hhmmss>_E<hhmmss>"  |  "_SEG<n>_S<hhmmss>_E<hhmmss>"
 _TWO_DVR_SEGMENT_RE = re.compile(
+    r"(?:_(?:thru3d(?:_512)?|zipdepth(?:_512|_1024)?|base|small|base_hd|small_hd|large_hd)_(?:stretch|layered))?"
     r"(?:_SEG\d+_S\d{6}_E\d{6}|_S\d{6}(?:_E\d{6})?)?",
     re.IGNORECASE,
 )
@@ -108,7 +110,7 @@ def _source_stem_variants(source_stem: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((source_stem, stripped, strip_source_vr_markers(source_stem).lower())))
 
 
-def matches_offline_output_for_source(source: Path, candidate: Path) -> bool:
+def matches_offline_output_for_source(source: Path, candidate: Path, *, full_only: bool = False) -> bool:
     if candidate == source or candidate.suffix.lower() not in config.VIDEO_EXTS:
         return False
     candidate_stem = candidate.stem.lower()
@@ -122,23 +124,25 @@ def matches_offline_output_for_source(source: Path, candidate: Path) -> bool:
             if not candidate_stem.startswith(f"{source_stem}_") or not candidate_stem.endswith(suffix_l):
                 continue
             middle = candidate_stem[len(source_stem):-len(suffix_l)]
-            if _ENGINE_SEGMENT_RE.fullmatch(middle):
+            match = _ENGINE_SEGMENT_RE.fullmatch(middle)
+            if match and (not full_only or match.group("full")):
                 return True
     return False
 
 
 def has_offline_passthrough_output(source: Path, siblings: Iterable[Path] | None = None) -> bool:
+    """Only full outputs may suppress live playback in the media index and DLNA."""
     if source.suffix.lower() not in config.VIDEO_EXTS:
         return False
     try:
         candidates = list(source.parent.iterdir()) if siblings is None else siblings
     except OSError:
         return False
-    return any(matches_offline_output_for_source(source, candidate) for candidate in candidates)
+    return any(matches_offline_output_for_source(source, candidate, full_only=True) for candidate in candidates)
 
 
 def matches_offline_two_dvr_output_for_source(source: Path, candidate: Path) -> bool:
-    if candidate == source or candidate.suffix.lower() not in config.VIDEO_EXTS:
+    if candidate == source or candidate.suffix.lower() not in config.VIDEO_EXTS or is_internal_intermediate_name(candidate.name):
         return False
     source_stem = source.stem.lower()
     candidate_stem = candidate.stem.lower()
@@ -156,6 +160,7 @@ def matches_offline_two_dvr_output_for_source(source: Path, candidate: Path) -> 
 
 
 def has_offline_two_dvr_output(source: Path, siblings: Iterable[Path] | None = None) -> bool:
+    """Recognize exports, including previews. Use reusable_two_dvr_output for playback."""
     if source.suffix.lower() not in config.VIDEO_EXTS:
         return False
     try:

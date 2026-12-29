@@ -13,9 +13,8 @@ each connection got along with the counters that show whether the filler settled
     uv run python -m tools.vmp4_frames_concurrency_probe videos/movie.mp4 3 conc.log
 
 The number to watch is ``stream begin``: one per genuine reposition is healthy,
-one every few seconds with little output is the 2026-06-20 thrash. Clear
-``runtime_cache/vmp4_frames/<digest>`` first or the frames are already cached and
-nothing has to be encoded.
+one every few seconds with little output is the 2026-06-20 thrash. Each new process starts
+with an empty frame buffer.
 """
 from __future__ import annotations
 

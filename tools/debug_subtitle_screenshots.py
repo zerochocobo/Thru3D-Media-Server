@@ -22,7 +22,7 @@ from ui.settings import SETTINGS_PATH
 
 
 DEFAULT_VIDEO = config.ROOT / "videos" / "sub_35s.mp4"
-DEFAULT_OUT_DIR = config.ROOT / "debug_output" / "subtitle_screenshots"
+DEFAULT_OUT_DIR = config.ROOT / "build" / "subtitle_screenshots"
 
 
 def _decode_rgb_frame(video_path: Path, seconds: float, max_width: int = 2048) -> Image.Image:
@@ -85,22 +85,7 @@ def _overlay_with_alpha(base: Image.Image, rgba: np.ndarray, left: int, top: int
 
 
 def _positioned_overlays(renderer: SubtitleRenderer, overlay, frame_width: int):
-    rgba, left, top = overlay
-    if rgba.size <= 0:
-        return []
-    eye_w = renderer.eye_width
-    mode = config.SUBTITLE_MODE
-    if mode == "auto":
-        mode = "dual" if frame_width >= 3000 else "mono"
-    if mode == "left":
-        positions = [(left, top)]
-    elif mode == "right":
-        positions = [(eye_w + left, top)]
-    elif mode == "dual":
-        positions = [(left, top), (eye_w + left + renderer.parallax_px(), top)]
-    else:
-        positions = [(max(0, (frame_width - int(rgba.shape[1])) // 2), top)]
-    return [(rgba, x, y) for x, y in positions]
+    return renderer.positioned_overlays(overlay)
 
 
 def _is_sbs_frame(renderer: SubtitleRenderer, frame_width: int) -> bool:
@@ -108,20 +93,11 @@ def _is_sbs_frame(renderer: SubtitleRenderer, frame_width: int) -> bool:
 
 
 def _positioned_overlay_for_eye(renderer: SubtitleRenderer, overlay, eye: int):
-    rgba, left, top = overlay
-    if rgba.size <= 0:
-        return None
-    mode = config.SUBTITLE_MODE
-    if mode == "auto":
-        mode = "dual"
-    if mode == "left" and eye != 0:
-        return None
-    if mode == "right" and eye != 1:
-        return None
-    eye_left = left
-    if mode == "dual" and eye == 1:
-        eye_left += renderer.parallax_px()
-    return rgba, eye_left, top
+    offset = eye * renderer.eye_width
+    for rgba, left, top in renderer.positioned_overlays(overlay):
+        if offset <= left < offset + renderer.eye_width:
+            return rgba, left-offset, top
+    return None
 
 
 def _render_overlay(renderer: SubtitleRenderer, seconds: float, timeout_sec: float = 5.0):
@@ -264,7 +240,8 @@ def _write_case(
     use_matting: bool,
 ) -> list[dict]:
     render_width, render_height = _preview_dimensions(video_path, preview_width)
-    renderer = SubtitleRenderer(subtitle_path, render_width, render_height)
+    renderer = SubtitleRenderer.for_output(subtitle_path, render_width, render_height,
+                                           mode=scenario, source_stem=video_path.stem)
     samples = _subtitle_sample_times(renderer, max_cues)
     case_dir = out_dir / f"{scenario}_{subtitle_path.suffix.lower().lstrip('.')}"
     case_dir.mkdir(parents=True, exist_ok=True)

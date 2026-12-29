@@ -53,6 +53,7 @@ from config import (
     PASSTHROUGH_NV12_RING_SLOTS,
     DECODE_MAX_SIDE,
     RVM_DOWNSAMPLE_RATIO,
+    T768_STABILIZE,
     RVM_ALPHA_SMOOTH,
     RVM_ALPHA_SMOOTH_WEIGHT,
     RVM_IOBINDING,
@@ -149,6 +150,54 @@ class _SceneCutDetector:
     def reset(self) -> None:
         self._ref_hist = None
         self._cooldown_left = 0
+
+
+class _MotionGatedAlpha:
+    """Filter weak alpha changes only while the local RGB stays similar."""
+
+    def __init__(self):
+        self.history = None
+        self.kernel = None
+
+    def step(self, rgb, alpha):
+        xp = np if isinstance(rgb, np.ndarray) else _cp
+        if rgb.dtype != xp.float32 or alpha.dtype != xp.float32:
+            self.history = None
+            return alpha
+        prev = self.history
+        # RGB and alpha are reusable inference buffers. Keep independent snapshots.
+        if prev is None or type(prev[0]) is not type(rgb) or prev[0].shape != rgb.shape:
+            self.history = (rgb.copy(), alpha.copy())
+            return alpha
+        old_rgb, old_alpha = prev
+        if xp is np:
+            change = np.max(np.abs(rgb - old_rgb), axis=1)
+            delta = old_alpha - alpha
+            gate = np.maximum(0, 1 - change * 10) * np.maximum(0, 1 - np.abs(delta) * 4)
+            result = alpha + 0.65 * gate * delta
+        else:
+            if self.kernel is None:
+                self.kernel = xp.ElementwiseKernel(
+                    "raw float32 rgb, raw float32 old, float32 a, float32 prev, int32 area",
+                    "float32 result",
+                    """
+                    int offset = i + 2 * (i / area) * area;
+                    float motion = 0.f;
+                    for (int c = 0; c < 3; ++c) {
+                        int j = offset + c * area;
+                        motion = fmaxf(motion, fabsf(rgb[j] - old[j]));
+                    }
+                    float delta = prev - a;
+                    float gate = fmaxf(0.f, 1.f - motion * 10.f)
+                               * fmaxf(0.f, 1.f - fabsf(delta) * 4.f);
+                    result = a + 0.65f * gate * delta;
+                    """,
+                    "t768_motion_gated_alpha",
+                )
+            result = self.kernel(rgb, old_rgb, alpha, old_alpha, rgb.shape[-1] * rgb.shape[-2])
+        old_rgb[...] = rgb
+        self.history = (old_rgb, result)
+        return result
 
 
 class _AlphaSmoother:
@@ -1171,7 +1220,17 @@ def _onnx_tensor_dtype(type_name: str):
     return None
 
 
-def _provider_config(providers: list[str]):
+def _matte_profile(size: int, batch: int) -> str:
+    if size == 768:
+        return f"rgb:{batch}x3x{size}x{size}"
+    shapes = [f"src:{batch}x3x{size}x{size}"]
+    for index, channels in enumerate((1, 2, 1, 1), start=1):
+        side = size >> index
+        shapes.append(f"r{index}i:{batch}x{channels}x{side}x{side}")
+    return ",".join(shapes)
+
+
+def _provider_config(providers: list[str], realtime_graph: Path | None = None):
     configured = []
     for provider in providers:
         if provider == "TensorrtExecutionProvider":
@@ -1185,9 +1244,22 @@ def _provider_config(providers: list[str]):
                 # fallback stable across realtime/offline too.
                 "trt_max_workspace_size": str(ONNX_TRT_MAX_WORKSPACE_BYTES),
             }
+            cache_path = ONNX_TRT_ENGINE_CACHE_PATH
+            if realtime_graph is not None:
+                import hashlib
+
+                from utils.realtime_matte import self_trained_size
+
+                size = self_trained_size(realtime_graph.name)
+                if size is None:
+                    raise ValueError(f"Unknown realtime graph: {realtime_graph.name}")
+                digest = hashlib.sha256(realtime_graph.read_bytes()).hexdigest()[:16]
+                cache_path = cache_path / f"{realtime_graph.stem}_{digest}_fp{16 if ONNX_TRT_FP16_ENABLE else 32}"
+                for kind, batch in (("min", 1), ("opt", 2), ("max", 2)):
+                    trt_options[f"trt_profile_{kind}_shapes"] = _matte_profile(size, batch)
             if ONNX_TRT_ENGINE_CACHE_ENABLE:
-                ONNX_TRT_ENGINE_CACHE_PATH.mkdir(parents=True, exist_ok=True)
-                trt_options["trt_engine_cache_path"] = str(ONNX_TRT_ENGINE_CACHE_PATH)
+                cache_path.mkdir(parents=True, exist_ok=True)
+                trt_options["trt_engine_cache_path"] = str(cache_path)
             if ONNX_TRT_DUMP_SUBGRAPHS:
                 trt_options["trt_dump_subgraphs"] = "True"
             if ONNX_TRT_DETAILED_BUILD_LOG:
@@ -1212,6 +1284,7 @@ def _provider_config(providers: list[str]):
 
 class Matter:
     def __init__(self, model_path: Path = MODEL_PATH, load_model: bool = True, warmup_runs: int | None = None):
+        self._lite512 = False
         self.model_kind = "utility"
         self._norm_scale = 1.0 / 255.0
         self._norm_bias = 0.0
@@ -1245,6 +1318,7 @@ class Matter:
             cooldown_frames=RVM_SCENE_COOLDOWN,
             ref_ema_alpha=RVM_SCENE_REF_EMA,
         ) if RVM_SCENE_RESET else None
+        self._motion_alpha = None
         self._alpha_smoother = _AlphaSmoother(RVM_ALPHA_SMOOTH_WEIGHT) if RVM_ALPHA_SMOOTH else None
         self._tmp_float: np.ndarray | None = None
         self._call_count = 0
@@ -1281,10 +1355,15 @@ class Matter:
             print("[matting] utility mode: ONNX matting model not loaded", file=sys.stderr)
             return
         if not model_path.exists():
+            if model_path.name in {"thru3d_video512.onnx", "thru3d_t768.onnx"}:
+                raise FileNotFoundError(f"Missing Thru3D model: {model_path}. Restore it or select standard RVM.")
             raise FileNotFoundError(
                 f"RVM ONNX not found: {model_path}. "
                 "Download rvm_mobilenetv3_fp32.onnx into models/."
             )
+        self._lite512 = Path(model_path).name == "thru3d_video512.onnx"
+        if model_path.name == "thru3d_t768.onnx" and T768_STABILIZE and not RVM_ALPHA_SMOOTH:
+            self._motion_alpha = _MotionGatedAlpha()
         self.model_kind = _detect_model_kind(model_path)
         if self.model_kind == "rmbg":
             self._norm_scale = 1.0 / 255.0
@@ -1296,8 +1375,12 @@ class Matter:
             self._norm_scale = 1.0 / 127.5
             self._norm_bias = -1.0
         providers = _filter_available_providers(ONNX_PROVIDERS)
+        from utils.realtime_matte import self_trained_size
+
+        custom = self_trained_size(model_path.name) is not None
         self._rvm_static_trt_available = (
-            self.model_kind == "rvm"
+            not custom
+            and self.model_kind == "rvm"
             and _GPU_OK
             and "TensorrtExecutionProvider" in providers
             and self._trt_static_model_path(1, MATTING_INPUT_SIZE, MATTING_INPUT_SIZE) is not None
@@ -1311,7 +1394,7 @@ class Matter:
         sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         if "DmlExecutionProvider" in session_providers:
             sess_opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-        provider_config = _provider_config(session_providers)
+        provider_config = _provider_config(session_providers, model_path if custom else None)
         self.sess = ort.InferenceSession(
             str(model_path), sess_options=sess_opts, providers=provider_config
         )
@@ -1350,7 +1433,7 @@ class Matter:
         active_providers = self.sess.get_providers()
         self._rvm_trt_active = "TensorrtExecutionProvider" in active_providers
         self._rvm_iobinding_enabled = self.model_kind == "rvm" and _GPU_OK and _should_enable_rvm_iobinding(active_providers)
-        if self._rvm_static_trt_available:
+        if self._rvm_static_trt_available or (custom and self._rvm_trt_active and _GPU_OK and RVM_IOBINDING):
             self._rvm_iobinding_enabled = True
         log.info(
             "Matting model loaded: kind=%s input=%s shape=%s type=%s output=%s wanted=%s active=%s composite_device=%s batch2=%s model_batch2=%s rvm_iobinding=%s",
@@ -1479,6 +1562,8 @@ class Matter:
         self._rvm_iobinding_failed = False
         if self._scene_detector is not None:
             self._scene_detector.reset()
+        if self._motion_alpha is not None:
+            self._motion_alpha.history = None
         if self._alpha_smoother is not None:
             self._alpha_smoother.reset()
         self._cached_alpha_small = None
@@ -2119,10 +2204,13 @@ class Matter:
             "io_downsample": self._rvm_io_downsample,
             "trt_static_states": self._trt_static_states,
             "trt_static_outputs": self._trt_static_outputs,
+            "motion_history": self._motion_alpha.history if self._motion_alpha is not None else None,
             "alpha_smooth_prev": self._alpha_smoother._prev if self._alpha_smoother is not None else None,
         }
 
     def _restore_rvm_state(self, state: dict[str, object] | None) -> None:
+        if self._motion_alpha is not None:
+            self._motion_alpha.history = state.get("motion_history") if state else None
         if state is None:
             self._rvm_rec = None
             self._rvm_rec_ort = None
@@ -2181,10 +2269,14 @@ class Matter:
         self._cached_alpha_small = None
         self._cached_alpha_shape = None
         self._cached_alpha_ort_shape = ""
+        if self._motion_alpha is not None:
+            self._motion_alpha.history = None
         if self._alpha_smoother is not None:
             self._alpha_smoother.reset()
 
-    def _smooth_rvm_alpha_batch(self, alpha_batch):
+    def _smooth_rvm_alpha_batch(self, alpha_batch, rgb=None):
+        if self._motion_alpha is not None and rgb is not None:
+            return self._motion_alpha.step(rgb, alpha_batch)
         if self._alpha_smoother is None:
             return alpha_batch
         return self._alpha_smoother.step(alpha_batch)
@@ -2229,8 +2321,10 @@ class Matter:
                 or self._rvm_rec[0].shape[0] != batch
                 or getattr(self, "_rvm_rec_sig", None) != sig):
             self._rvm_rec = [
-                np.zeros((batch, 1, 1, 1), dtype=self.input_dtype)
-                for _ in range(4)
+                np.zeros(self._rvm_initial_state_shape(self.input_names[i+1], batch, h, w)
+                         if getattr(self, "_lite512", False) else (batch, 1, 1, 1),
+                         dtype=self.input_dtype)
+                for i in range(4)
             ]
             self._rvm_rec_sig = sig
         if self._rvm_io_sig != sig:
@@ -2268,6 +2362,11 @@ class Matter:
         raise RuntimeError("onnxruntime OrtValue.update_inplace is required for CUDA RVM state init")
 
     def _rvm_output_ortvalue(self, name: str, shape: tuple[int, ...]) -> ort.OrtValue:
+        # Do not alias the previous Lite mask with the concurrently written state.
+        if getattr(self, "_lite512", False) and name.startswith("r") and name.endswith("o"):
+            slot = self._rvm_io_outputs.get(name)
+            if slot is not None and any(slot.data_ptr() == state.data_ptr() for state in (self._rvm_rec_ort or ())):
+                name += "_alternate"
         value = self._rvm_io_outputs.get(name)
         if value is None or tuple(value.shape()) != shape:
             value = ort.OrtValue.ortvalue_from_shape_and_type(shape, self.input_dtype, "cuda", 0)
@@ -2287,6 +2386,8 @@ class Matter:
             channels = {"r1": 16, "r2": 20, "r3": 40, "r4": 64}.get(name.lower()[:2])
         if scale is None or channels is None:
             return (batch, 1, 1, 1)
+        if getattr(self, "_lite512", False):
+            return (batch, channels, h // scale, w // scale)
         if not (self._rvm_trt_active or self._rvm_static_trt_available) and self.input_shape and self.input_shape[0] not in {1, 2}:
             return (batch, 1, 1, 1)
         return (
@@ -2370,7 +2471,11 @@ class Matter:
         if len(self.input_names) >= 6 and self._rvm_io_downsample is not None:
             binding.bind_ortvalue_input(self.input_names[5], self._rvm_io_downsample)
 
-        use_ort_allocated_outputs = "TensorrtExecutionProvider" in self.sess.get_providers()
+        # The 512 graph has fixed per-eye state shapes and alternating state
+        # buffers. Reuse them on TRT too, avoiding four device copies per frame.
+        use_ort_allocated_outputs = not getattr(self, "_lite512", False) and (
+            "TensorrtExecutionProvider" in self.sess.get_providers()
+        )
         for meta in self.output_metas:
             shape = None if use_ort_allocated_outputs else self._rvm_output_shape_for(meta.name, batch, h, w)
             if shape is None:
@@ -2396,13 +2501,13 @@ class Matter:
 
         pha_cp = self._ortvalue_to_cupy(pha_ort)
         if pha_cp.ndim == 4:
-            return self._smooth_rvm_alpha_batch(pha_cp[:, 0])
+            return self._smooth_rvm_alpha_batch(pha_cp[:, 0], x_dev)
         if pha_cp.ndim == 3:
-            return self._smooth_rvm_alpha_batch(pha_cp)
+            return self._smooth_rvm_alpha_batch(pha_cp, x_dev)
         squeezed = cp.squeeze(pha_cp)
         if squeezed.ndim == 2:
-            return self._smooth_rvm_alpha_batch(squeezed[None, ...])
-        return self._smooth_rvm_alpha_batch(squeezed)
+            return self._smooth_rvm_alpha_batch(squeezed[None, ...], x_dev)
+        return self._smooth_rvm_alpha_batch(squeezed, x_dev)
 
     def _run_rvm_static_trt_iobinding_from_dev(self, x_dev, batch: int, h: int, w: int):
         session = self._get_trt_static_session(batch, h, w)
@@ -2497,7 +2602,7 @@ class Matter:
             self._rvm_rec = [np.ascontiguousarray(r.astype(self.input_dtype, copy=False)) for r in rec_outs[:4]]
         elif len(outputs) >= 6:
             self._rvm_rec = [np.ascontiguousarray(r.astype(self.input_dtype, copy=False)) for r in outputs[-4:]]
-        return self._smooth_rvm_alpha_batch(self._postprocess_alpha_batch(self._extract_alpha_batch(pha)))
+        return self._smooth_rvm_alpha_batch(self._postprocess_alpha_batch(self._extract_alpha_batch(pha)), x)
 
     @staticmethod
     def _extract_alpha(out: np.ndarray) -> np.ndarray:

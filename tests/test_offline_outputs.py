@@ -74,6 +74,9 @@ class OfflineOutputDetectionTests(unittest.TestCase):
         self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_S000130_3D_LR_Screen.mp4")))
         self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_S000130_E000200_3D_LR_Screen.mp4")))
         self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_SEG2_S000130_E000505_3D_LR_Screen.mp4")))
+        self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_thru3d_layered_3D_LR_Screen.mp4")))
+        self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_thru3d_512_stretch_3D_LR_Screen.mp4")))
+        self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_zipdepth_1024_layered_S000001_E000010_3D_LR_Screen.mp4")))
         # Legacy flat3d SBS output naming is still recognized.
         self.assertTrue(matches_offline_two_dvr_output_for_source(source, Path("movie_2dvr_base_flat3d_LR_SBS.mp4")))
 

@@ -44,6 +44,9 @@ class _FakeArray:
 class _FakeCp:
     float32 = "float32"
 
+    def __init__(self) -> None:
+        self.cuda = mock.Mock(spec=["get_current_stream"])
+
     @staticmethod
     def empty(shape, dtype=None):
         return _FakeArray(shape)
@@ -231,8 +234,9 @@ class AlphaPackerTests(unittest.TestCase):
 
         self.assertEqual(out, "out_nv12")
         self.assertEqual(calls[0][1][0], "uploaded_nv12")
+        packer._cp.cuda.get_current_stream.return_value.synchronize.assert_called_once_with()
 
-    def test_pack_uploaded_blends_subtitles_after_projection_before_alpha_layout(self) -> None:
+    def test_pack_uploaded_waits_for_current_stream_after_subtitles_and_alpha_layout(self) -> None:
         matter = _Matter()
         packer = AlphaPacker.__new__(AlphaPacker)
         packer.matter = matter
@@ -250,10 +254,16 @@ class AlphaPackerTests(unittest.TestCase):
         packer._blend_projected_subtitles = lambda *args: calls.append(("subtitle_layer", args))  # type: ignore[method-assign]
         matter._ensure_dev_nv12_out = lambda h, w: "out_nv12"  # type: ignore[attr-defined]
 
-        out = packer.pack_uploaded(_DeviceAlpha(), 2160, 3840, subtitle_overlay=[("rgba", 1, 2)])
-
-        self.assertEqual(out, "out_nv12")
-        self.assertEqual([name for name, _args in calls], ["project", "subtitle_layer", "alpha_layout"])
+        # A packer can be called under a different CuPy stream on the next frame.
+        for frame in range(2):
+            stream = mock.Mock(spec=["synchronize"])
+            packer._cp.cuda.get_current_stream.return_value = stream
+            stream.synchronize.side_effect = lambda: calls.append(("ready", ()))
+            calls.clear()
+            with self.subTest(frame=frame):
+                out = packer.pack_uploaded(_DeviceAlpha(), 2160, 3840, subtitle_overlay=[("rgba", 1, 2)])
+                self.assertEqual(out, "out_nv12")
+                self.assertEqual([name for name, _args in calls], ["project", "subtitle_layer", "alpha_layout", "ready"])
 
 
 if __name__ == "__main__":

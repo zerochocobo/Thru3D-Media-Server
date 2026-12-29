@@ -1,4 +1,7 @@
-"""Materialise the frames VMP4 as a real file and check it decodes and seeks.
+"""Materialise a legacy disk snapshot and check it decodes and seeks.
+
+Current slot_frames servers keep video frames in memory. This offline tool is
+only for snapshots saved by older servers.
 
 The frames backend serves a virtual MP4 that only ever exists as HTTP ranges, so
 a decode failure on a headset is hard to attribute: container, content, realtime
@@ -34,6 +37,8 @@ SRC = Path(sys.argv[1])
 DIGEST = sys.argv[2]
 OUT = Path(sys.argv[3])
 cache = Path("runtime_cache/vmp4_frames") / DIGEST
+if not cache.is_dir() or not any(cache.glob("frame_*.bin")):
+    raise SystemExit("No legacy frame snapshot found. Current servers keep frames in memory.")
 
 info = probe_cached(SRC)
 mode = "green"

@@ -1,11 +1,11 @@
 {
   "rows": [
     {
-      "player": "Thru3D Media Player",
+      "player": "Thru3D Media Player XR",
       "alpha": true,
       "gray_green": false,
       "chroma_key": false,
-      "website_url": "",
+      "website_url": "https://thru3d.com",
       "notes_url": "",
       "notes_key": "player_support.alpha_only"
     },

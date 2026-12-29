@@ -1,5 +1,6 @@
 ﻿from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -89,6 +90,28 @@ class SettingsTests(unittest.TestCase):
         ):
             s = settings_module.Settings()
         self.assertEqual(s.data["superres_target_height"], 4096)
+
+    def test_stored_zipdepth_moves_to_the_projects_model_once(self) -> None:
+        for stored, live, offline in (
+            ('{"two_dvr_live_model": "zipdepth", "two_dvr_offline_model": "zipdepth_512"}', "thru3d", "thru3d_512"),
+            ('{"two_dvr_live_model": "zipdepth_512", "two_dvr_offline_model": "zipdepth_1024"}', "thru3d_512", "zipdepth_1024"),
+            ('{"mode_two_dvr": true}', "thru3d", "thru3d_512"),
+        ):
+            with tempfile.TemporaryDirectory() as raw:
+                path = Path(raw) / "ui_settings.json"
+                path.write_text(stored, encoding="utf-8")
+                # An older migration, long done on such an installation, used to reset the live model.
+                (Path(raw) / "ui_settings_meta.json").write_text('{"migrations": ["20260616_two_dvr_strength"]}', encoding="utf-8")
+                with (
+                    patch.object(settings_module, "SETTINGS_PATH", path),
+                    patch.object(settings_module, "SETTINGS_META_PATH", Path(raw) / "ui_settings_meta.json"),
+                ):
+                    settings = settings_module.Settings()
+                    self.assertEqual((settings.data["two_dvr_live_model"], settings.data["two_dvr_offline_model"]), (live, offline))
+                    # Chosen again afterwards, it stays.
+                    settings.data["two_dvr_live_model"] = "zipdepth"
+                    settings.save()
+                    self.assertEqual(settings_module.Settings().data["two_dvr_live_model"], "zipdepth")
 
     def test_stored_profile_seek_route_policy_migrates_to_all(self) -> None:
         root = Path("runtime_cache/test_ui_settings_seek_route_policy_migration")

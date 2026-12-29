@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
+
 
 class Da3DownloadAndTrtTests(unittest.TestCase):
     def test_chinese_ui_download_uses_hf_mirror_only(self) -> None:
@@ -54,109 +56,133 @@ class Da3DownloadAndTrtTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         build_trt.assert_called_once_with("both")
 
-    def test_startup_warmup_checks_only_selected_preset(self) -> None:
+    def test_zipdepth_can_fall_back_but_build_rejects_fallback_even_with_old_cache(self) -> None:
+        from offline import da3_depth, player_depth, two_dvr
+
+        for active in ("CPUExecutionProvider", "CUDAExecutionProvider"):
+            session = MagicMock()
+            session.get_providers.return_value = [active]
+            with (
+                self.subTest(active=active),
+                tempfile.TemporaryDirectory() as raw,
+                patch.object(da3_depth.config, "ROOT", Path(raw)),
+                patch.dict(player_depth._SESSIONS, clear=True),
+                patch.object(da3_depth.ort, "get_available_providers", return_value=[active]),
+                patch.object(da3_depth.ort, "InferenceSession", return_value=session),
+                patch.object(two_dvr, "log") as log,
+            ):
+                cache = Path(raw) / "runtime_cache" / "da3_trt" / "zipdepth"
+                cache.mkdir(parents=True)
+                (cache / "old.engine").write_bytes(b"engine")
+                with self.assertLogs("offline.da3_depth", level="WARNING") as warnings:
+                    engine = player_depth.session_for("trt", "zipdepth")
+                self.assertEqual(engine.providers, [active])
+                self.assertIn(active, warnings.output[0])
+                self.assertEqual(two_dvr.main(["build-trt", "--model", "zipdepth"]), 1)
+                self.assertIn(active, str(log.call_args_list))
+                self.assertNotIn(" ready ", str(log.call_args_list))
+                session.run.assert_called_once()
+
+    def test_zipdepth_requires_nonempty_engine_for_exact_preset(self) -> None:
+        from offline import da3_depth, two_dvr
+
+        engine = SimpleNamespace(providers=[da3_depth.TRT_PROVIDER, "CUDAExecutionProvider"])
+        with (
+            tempfile.TemporaryDirectory() as raw,
+            patch.object(da3_depth.config, "ROOT", Path(raw)),
+            patch.object(two_dvr, "session_for", return_value=engine),
+            patch.object(two_dvr, "log") as log,
+        ):
+            cache = Path(raw) / "runtime_cache" / "da3_trt" / "zipdepth_512"
+            cache.mkdir(parents=True)
+            (cache / "cache.timing").write_bytes(b"timing")
+            (cache / "empty.engine").touch()
+            (cache / "dir.engine").mkdir()
+            other = cache.with_name("zipdepth")
+            other.mkdir()
+            (other / "other.engine").write_bytes(b"engine")
+            cmd = ["build-trt", "--model", "zipdepth_512"]
+            self.assertEqual(two_dvr.main(cmd), 1)
+            self.assertNotIn(" ready ", str(log.call_args_list))
+            (cache / "ok.engine").write_bytes(b"engine")
+            self.assertEqual(two_dvr.main(cmd), 0)
+            self.assertIn("zipdepth_512 ready on TensorrtExecutionProvider", str(log.call_args_list))
+
+    def test_da3_build_checks_after_inference_and_no_installed_model_is_not_success(self) -> None:
+        from offline import da3_depth, two_dvr
+
+        session = MagicMock()
+        session.get_providers.return_value = [da3_depth.TRT_PROVIDER]
+        session.get_inputs.return_value = [SimpleNamespace(name="src", type="tensor(float)")]
+
+        def fallback(*args):
+            session.get_providers.return_value = ["CPUExecutionProvider"]
+            return [np.ones((1, 518, 518), dtype=np.float32)]
+
+        session.run.side_effect = fallback
+        with (
+            tempfile.TemporaryDirectory() as raw,
+            patch.object(da3_depth.config, "ROOT", Path(raw)),
+            patch.object(da3_depth.ort, "InferenceSession", return_value=session),
+            patch.object(da3_depth.ort, "get_available_providers", return_value=[da3_depth.TRT_PROVIDER]),
+            patch.object(two_dvr, "log") as log,
+        ):
+            self.assertEqual(two_dvr.main(["build-trt", "--model", "both"]), 1)
+            session.run.assert_not_called()
+            model = da3_depth.default_model_path("small")
+            model.parent.mkdir(parents=True)
+            model.touch()
+            cache = Path(raw) / "runtime_cache" / "da3_trt" / "small"
+            cache.mkdir(parents=True)
+            (cache / "old.engine").write_bytes(b"engine")
+            self.assertEqual(two_dvr.main(["build-trt", "--model", "small"]), 1)
+            session.run.assert_called_once()
+            self.assertIn("CPUExecutionProvider", str(log.call_args_list))
+            self.assertNotIn(" ready ", str(log.call_args_list))
+
+    def test_optional_nvds_warmup_checks_both_sessions(self) -> None:
+        from offline import da3_depth, nvds_stabilizer, two_dvr
+
+        engine = SimpleNamespace(providers=[da3_depth.TRT_PROVIDER])
+        nvds = MagicMock(split=True)
+        nvds.backbone_session.get_providers.return_value = ["CUDAExecutionProvider"]
+        nvds.head_session.get_providers.return_value = ["CPUExecutionProvider"]
+        with (
+            patch.object(two_dvr, "session_for", return_value=engine),
+            patch.object(da3_depth, "trt_engine_cached", return_value=True),
+            patch.object(nvds_stabilizer, "warmup", return_value=nvds),
+            patch.object(two_dvr, "log"),
+        ):
+            cmd = ["build-trt", "--model", "zipdepth", "--include-nvds"]
+            self.assertEqual(two_dvr.main(cmd), 1)
+            nvds.head_session.get_providers.return_value = ["CUDAExecutionProvider"]
+            self.assertEqual(two_dvr.main(cmd), 0)
+
+    def test_startup_warms_player_model_and_budgets_cache_load(self) -> None:
         import onnxruntime as ort
         import main
-        from offline import da3_depth
+        from offline import da3_depth, player_depth
 
-        class FakeLog:
-            def info(self, *_args, **_kwargs) -> None:
-                pass
-
-            def warning(self, *_args, **_kwargs) -> None:
-                pass
-
-        with tempfile.TemporaryDirectory() as raw:
-            model_path = Path(raw) / "da3_base.onnx"
-            model_path.write_bytes(b"onnx")
-            cached_calls = []
-            session = SimpleNamespace(run=MagicMock(return_value=[None]))
-            fake_engine = SimpleNamespace(
-                providers=["TensorrtExecutionProvider"],
-                session=session,
-                input_name="input",
-                output_name="output",
-                folded=True,
-                size=518,
-            )
-
-            def fake_cached(model: str) -> bool:
-                self.assertEqual(model, "base")
-                cached_calls.append(model)
-                return True
-
-            def fake_model_path(model: str) -> Path:
-                self.assertEqual(model, "base")
-                return model_path
-
+        for cached in (True, False):
             with (
+                self.subTest(cached=cached),
                 patch.object(main, "_passthrough_mode_enabled", return_value=True),
-                patch.object(main.config, "TWO_DVR_MODEL", "base"),
+                patch.object(main.config, "TWO_DVR_MODEL", "zipdepth_512"),
                 patch.object(ort, "get_available_providers", return_value=["TensorrtExecutionProvider"]),
-                patch.object(da3_depth, "trt_engine_cached", side_effect=fake_cached),
-                patch.object(da3_depth, "default_model_path", side_effect=fake_model_path),
-                patch.object(da3_depth, "_ENGINE_CACHE", {}),
-                patch.object(da3_depth, "Da3DepthEngine", return_value=fake_engine) as engine,
-                patch.object(main, "set_startup_phase"),
+                patch.object(da3_depth, "trt_engine_cached", side_effect=[cached, True]) as check,
+                patch.object(player_depth, "model_path", return_value=MagicMock()),
+                patch.object(player_depth, "session_for", return_value=SimpleNamespace(providers=[da3_depth.TRT_PROVIDER])) as warm,
+                patch.object(main, "set_startup_phase") as phase,
                 patch.object(main, "start_heartbeat"),
                 patch.object(main, "stop_heartbeat"),
             ):
-                main._warmup_da3_trt_if_needed(FakeLog(), step_total=3, provider_kind="trt")
-
-        engine.assert_called_once_with(variant="base", provider="trt")
-        session.run.assert_called_once()
-
-    def test_startup_warmup_budgets_the_step_even_when_the_cache_is_present(self) -> None:
-        """Loading a cached engine still takes tens of seconds.
-
-        Without a floor, a step whose history was learned as skipped (0.01s)
-        would drive the plan bar and ETA straight to the end of its segment.
-        """
-        import onnxruntime as ort
-        import main
-        from offline import da3_depth
-
-        class FakeLog:
-            def info(self, *_args, **_kwargs) -> None:
-                pass
-
-            def warning(self, *_args, **_kwargs) -> None:
-                pass
-
-        for cache_present in (True, False):
-            with self.subTest(cache_present=cache_present), tempfile.TemporaryDirectory() as raw:
-                model_path = Path(raw) / "da3_base.onnx"
-                model_path.write_bytes(b"onnx")
-                session = SimpleNamespace(run=MagicMock(return_value=[None]))
-                fake_engine = SimpleNamespace(
-                    providers=["TensorrtExecutionProvider"],
-                    session=session,
-                    input_name="input",
-                    output_name="output",
-                    folded=True,
-                    size=518,
-                )
-                with (
-                    patch.object(main, "_passthrough_mode_enabled", return_value=True),
-                    patch.object(main.config, "TWO_DVR_MODEL", "base"),
-                    patch.object(ort, "get_available_providers", return_value=["TensorrtExecutionProvider"]),
-                    patch.object(da3_depth, "trt_engine_cached", return_value=cache_present),
-                    patch.object(da3_depth, "default_model_path", return_value=model_path),
-                    patch.object(da3_depth, "_ENGINE_CACHE", {}),
-                    patch.object(da3_depth, "Da3DepthEngine", return_value=fake_engine),
-                    patch.object(main, "set_startup_phase") as phase,
-                    patch.object(main, "start_heartbeat"),
-                    patch.object(main, "stop_heartbeat"),
-                ):
-                    main._warmup_da3_trt_if_needed(FakeLog(), step_total=3, provider_kind="trt")
-
-                minimums = [call.kwargs.get("minimum_step_estimate_sec") for call in phase.call_args_list]
-                self.assertTrue(minimums)
-                for minimum in minimums:
-                    self.assertIsNotNone(minimum)
-                    self.assertGreaterEqual(minimum, 30.0)
-                for call in phase.call_args_list:
-                    self.assertEqual(call.kwargs.get("trt_building"), not cache_present)
+                main._warmup_da3_trt_if_needed(MagicMock(), step_total=3, provider_kind="trt")
+            warm.assert_called_once_with("trt", "zipdepth_512")
+            self.assertEqual(check.call_count, 2)
+            self.assertTrue(all(c.args == ("zipdepth_512",) for c in check.call_args_list))
+            for c in phase.call_args_list:
+                self.assertGreaterEqual(c.kwargs["minimum_step_estimate_sec"], 30)
+                self.assertEqual(c.kwargs["trt_building"], not cached)
 
     def test_startup_da3_warmup_failure_is_nonfatal(self) -> None:
         import main

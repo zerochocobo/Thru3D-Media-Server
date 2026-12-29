@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 import unittest
 from io import BytesIO
 from pathlib import Path
@@ -9,13 +12,29 @@ from unittest.mock import MagicMock, patch
 import config
 from pipeline.pynv_stream import (
     PyNvPassthroughStream,
+    _cfr_plan,
     _hevc_nal_summary,
     _mux_intermediate_ts_probe_args,
     _slate_frame_pace_delay,
+    _trim_audio_preroll,
 )
+from utils.video_metadata import VideoTimingMetadata, cfr_source_index
 
 
 class PyNvMuxLatencyTests(unittest.TestCase):
+    def test_decoder_length_and_seek_use_one_cfr_timeline(self) -> None:
+        fps = 60000 / 1001
+        for duration in (0.0, 2.002, 1.99, 2.5):
+            timing = VideoTimingMetadata(source_fps=fps, duration=duration)
+            with self.subTest(duration=duration):
+                self.assertEqual(_cfr_plan(timing, fps, 120, 0, 0)[2:], (0, 120, 0))
+                self.assertEqual(_cfr_plan(timing, fps, 120, 1, 0)[2:], (60, 60, 60))
+                self.assertEqual(_cfr_plan(timing, fps, 120, 1, 30)[2:], (30, 30, 60))
+                self.assertEqual(_cfr_plan(timing, fps, 120, 2.002, 0)[3], 0)
+                self.assertEqual(_cfr_plan(timing, fps, 120, 119 / fps, 0)[2:], (119, 1, 119))
+        self.assertEqual(cfr_source_index(59, fps, 30), 118)
+        self.assertEqual(cfr_source_index(30 * 3600, fps, 30), 215784)
+
     def _stream(self, *, container: str = "mpegts") -> PyNvPassthroughStream:
         stream = PyNvPassthroughStream(
             Path("sample.mp4"),
@@ -210,6 +229,26 @@ class PyNvMuxLatencyTests(unittest.TestCase):
         self.assertEqual(cmd[frag_index + 1], str(config.PASSTHROUGH_FMP4_FRAG_DURATION_US))
         self.assertEqual(config.PASSTHROUGH_FMP4_FRAG_DURATION_US, 100000)
 
+    def test_copy_audio_seek_discards_negative_preroll_after_second_input(self) -> None:
+        for start, mode, expected in [(17., "copy", ["17.000", "0"]), (0., "copy", []),
+                                      (17., "aac", ["17.000"])]:
+            with self.subTest(start=start, mode=mode):
+                stream = self._stream()
+                stream.start_sec = start
+                with (
+                    patch("pipeline.pynv_stream.subprocess.Popen") as popen,
+                    patch.object(stream, "_audio_mode", return_value=mode),
+                    patch.object(stream, "_cached_aac_input", return_value=None),
+                    patch("pipeline.pynv_stream.config.PASSTHROUGH_AUDIO_MPEGTS_TIMESTAMP_MODE", "setts"),
+                ):
+                    stream._open_muxer(30., 13.033)
+                cmd = popen.call_args.args[0]
+                seeks = [i for i, arg in enumerate(cmd) if arg == "-ss"]
+                self.assertEqual([cmd[i + 1] for i in seeks], expected)
+                if len(seeks) == 2:
+                    self.assertLess(seeks[0], cmd.index(str(stream.src)))
+                    self.assertGreater(seeks[1], cmd.index(str(stream.src)))
+
     def test_single_stage_setts_uses_actual_fps_ticks(self) -> None:
         stream = self._stream()
         proc = MagicMock()
@@ -232,7 +271,7 @@ class PyNvMuxLatencyTests(unittest.TestCase):
         self.assertIn("-analyzeduration", raw_input_args)
         self.assertEqual(raw_input_args[raw_input_args.index("-analyzeduration") + 1], "1000000")
         bsf_index = cmd.index("-bsf:v")
-        self.assertIn("pts=N*1502:dts=N*1502", cmd[bsf_index + 1])
+        self.assertIn("pts=round(N*3003/2):dts=round(N*3003/2)", cmd[bsf_index + 1])
         self.assertNotIn("pts=N*3000:dts=N*3000", cmd[bsf_index + 1])
 
     def test_pipe_ts_video_mux_does_not_insert_hevc_aud_before_setts(self) -> None:
@@ -425,6 +464,26 @@ class PyNvMuxLatencyTests(unittest.TestCase):
         self.assertNotIn("T2b_final_first_stderr", stream._first_chunk_marks)
         self.assertNotIn("T3a_final_video_codec", stream._first_chunk_marks)
         self.assertNotIn("T3c_final_output_ready", stream._first_chunk_marks)
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+def test_audio_copy_seek_between_keyframes_starts_at_first_matching_packet(tmp_path):
+    # Use a long GOP to make input-side seeking land well before 1.5 seconds.
+    src = tmp_path / "source.mp4"
+    out = tmp_path / "audio.ts"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                    "color=s=128x72:r=30:d=3", "-f", "lavfi", "-i",
+                    "anullsrc=r=48000:cl=stereo:d=3", "-c:v", "mpeg4", "-g", "90",
+                    "-c:a", "aac", str(src)], check=True, timeout=30)
+    subprocess.run(["ffmpeg", "-v", "error", "-ss", "1.5", "-i", str(src),
+                    "-map", "0:a:0", *_trim_audio_preroll(1.5), "-c:a", "copy",
+                    "-avoid_negative_ts", "disabled", "-muxdelay", "0", str(out)],
+                   check=True, timeout=30)
+    data = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                                    "stream=start_time,duration", "-of", "json", str(out)], timeout=30)
+    audio = json.loads(data)["streams"][0]
+    assert 0 <= float(audio["start_time"]) <= 1024 / 48000
+    assert abs(float(audio["duration"]) - 1.5) < .05
 
 
 if __name__ == "__main__":

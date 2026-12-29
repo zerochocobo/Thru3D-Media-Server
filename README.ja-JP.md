@@ -16,7 +16,7 @@ Thru3D Media Server の目標は、すべてのVR動画をパススルー対応�
 
 Thru3D Media Server は Thru3D シリーズの Windows 向けメディアサーバーです。Thru3D Media Player と連携し、ほかの互換 DLNA プレーヤーにも対応します。
 
-Windows ビルドの実行ファイルは `Thru3D_Media_Server.exe`、出力先は `dist/Thru3D_Media_Server/` です。
+Windows ビルドの実行ファイルは `Thru3D_Media_Server.exe`、既定の出力先は `build/package/dist/Thru3D_Media_Server/` です。
 
 ## プロジェクトの起源
 
@@ -34,8 +34,8 @@ Windows ビルドの実行ファイルは `Thru3D_Media_Server.exe`、出力先�
 - パススルーストリームへのリアルタイム字幕埋め込み
 - グリーンスクリーンモードと Alpha パススルーモード
 - オフラインパススルー動画生成
-- DA3 深度と GPU ステレオレンダリングによる、平面 2D 動画のリアルタイム/オフライン 2D→3D / VR 生成
-- 内蔵の時間方向安定化と、オフライン 16:9 ジョブ向け NVDS ONNX 安定化を含む、任意の 2D→3D 深度安定化
+- 平面動画の 3D・VR 変換にプレーヤーと同じ動画深度モデル（既定は Thru3D、ZipDepth も選択可）とショット単位の深度安定化を使用します。
+- リアルタイム再生は既定で 384×224 の深度入力とエッジ引き伸ばしを使用します。ホームの 2D→3D 設定で 512×288 に切り替えられます。オフライン変換は 512×288 とレイヤー穴埋めが既定で、1024×576 やエッジ引き伸ばしも選べます。
 - 対応する2D/VRソース向けリアルタイム/オフライン NVIDIA RTX Video Super Resolutionと、適応型 `8K VR / 4K 2D` 出力
 - 2:1 SBS VRの左右眼GPU処理と、オフライン4K VR→8K VR用8192x4096 HEVC出力
 - SuperResのターゲットは ネイティブ1x / 2K / 4K / 6K VR / 8K VR。ネイティブ1xは拡大せずソース解像度で強化します
@@ -70,6 +70,13 @@ UTF-8 字幕を元動画と同じフォルダーに置きます。例：`movie.m
 
 元動画の外部字幕は、リアルタイム字幕焼き込みのスイッチと独立しています。プレーヤー側の DLNA 字幕検出対応が必要です。字幕ファイルのバイト列は変更せず、文字コードの自動変換は行いません。
 
+## VR 字幕とオフライン変換
+
+- 焼き込みには動画と同名の `.ass` または `.srt` を使います。VR180 と魚眼では共通の字幕面を左右の目から別々に投影します。Yaw は右向き、Pitch は上向きが正です。瞳孔間距離は 63 mm 固定で、字幕は動画に固定されます。平面の 2D→3D 出力では左右の画面に直接配置します。
+- リアルタイム変換の初期設定は Thru3D 384×224、ファイル変換は Thru3D 512×288 です。伸張とレイヤー補完ではショット単位で深度を安定させます。旧オプション `--temporal-window` は 0 のみ指定できます。その他の旧時間方向設定は従来の DA3 レンダラー専用です。
+- オフライン変換では動画の隣に `.mp4.2dvr.json` を保存します。スキップ時は元動画、設定、区間の順序、出力を照合します。記録のない旧ファイルや設定を変えた場合は同名の出力を更新します。複数の版を残す場合は別の出力先を選んでください。
+- リアルタイム再生とシーク再生の代わりに使うのは、条件が一致する全編の出力だけです。プレビュー、区間結合、字幕の焼き込みが必要な場合はオンライン変換も利用できます。
+
 ## 動作要件
 
 - Windows 10 / 11
@@ -84,6 +91,8 @@ UTF-8 字幕を元動画と同じフォルダーに置きます。例：`movie.m
 ```bash
 uv run python main.py
 ```
+
+ソースから 2D→3D を利用する際は初回の深度安定化 DLL のビルドに Visual Studio C++ x64 Build Tools が必要です。Windows 配布版には DLL が含まれています。
 
 デスクトップ UI を起動:
 
@@ -146,7 +155,7 @@ Meta Quest 3 でテストしています。
 - メディアルートにはローカルパスを使用します。ローカルドライブ/ディレクトリとしてマウントされたクラウドドライブは利用できますが、UNCネットワーク共有ルートは拒否されます。
 - `PT_PASSTHROUGH_OUTPUT_MODE` は `none`、`green`、`alpha`、`two_dvr`、`superres`、`green,alpha,two_dvr,superres` のような組み合わせ、旧互換のgreen + alpha用 `all` に対応しています
 - Alpha モードでは DLNA 仮想アイテムのタイトルとして `Alpha Passthrough` が使われます
-- リアルタイム 2D→3D は `PT_TWO_DVR_MODEL`、`PT_TWO_DVR_STRENGTH`、関連する `PT_TWO_DVR_*` 設定を使用します。オフライン 2D→3D / VR は、デスクトップ UI からモデル、品質/速度、時間方向安定化、既存ターゲットのスキップを設定できます。
+- リアルタイムの 3D 強度は `PT_TWO_DVR_STRENGTH` で設定します。単一動画と一括変換のどちらでも深度モデル、ステレオ生成方式、出力投影を選択できます。
 - リアルタイムSuperResは `PT_RTX_VSR_TARGET_HEIGHT`、`PT_RTX_VSR_QUALITY`、`PT_RTX_VSR_HDR_LOOK` を使用します。適応型4096ターゲットは、認識された2:1 SBS VRでは8192x4096、通常の2Dでは3840x2160を出力します。HDRルックを `truehdr` にしてもオフライン処理のみに適用され、リアルタイムはSDRルックのままです。
 - 同名 `.si.wav` ファイルで `[SI]` DLNAエントリが有効になります。現在のDLNA再生は `/si_live` のリアルタイムMPEG-TSと開始オフセットを使用し、旧 `/media_si` はフォールバックとして残ります。
 - DLNA Liveディレクトリには、該当する場合 `[GREEN]`、`[ALPHA]`、`[2D>3D]`、`[SuperRes]`、`[SI]` マーカーと、開始時間選択フォルダーが表示されます。
@@ -180,7 +189,9 @@ Thru3D Media Server 自体はマッティングモデルを学習しません。
 | Robust Video Matting (RVM) | `rvm_mobilenetv3_fp32.onnx` と `rvm_resnet50_fp32.onnx` を含む、主要なリアルタイムマッティング経路 | [GitHub](https://github.com/PeterL1n/RobustVideoMatting) |
 | MatAnyone2 | オフライン変換と実験的ワークフローで使う、低速だが通常は高品質なマッティング経路 | [GitHub](https://github.com/pq-yang/MatAnyone2) |
 | Segment Anything Model 3 (SAM 3) | 高品質オフラインAlpha前処理で使う任意の補助モデル | [GitHub](https://github.com/facebookresearch/sam3) |
-| Depth Anything 3 (DA3) | リアルタイム/オフライン 2D→3D / VR 生成で使う単眼深度モデル | [GitHub](https://github.com/ByteDance-Seed/Depth-Anything-3) |
+| Thru3D 深度モデル | 本プロジェクトが学習した動画深度モデル（384×224 / 512×288）、既定；エンコーダーは MobileNetV4（Apache-2.0） | — |
+| ZipDepth | 同梱の動画深度モデル（384×224 / 512×288 / 1024×576） | [GitHub](https://github.com/fabiotosi92/ZipDepth) |
+| Depth Anything 3 (DA3) | オフライン変換で選択できる単眼深度モデル | [GitHub](https://github.com/ByteDance-Seed/Depth-Anything-3) |
 | NVDS | 16:9 ソース向けの任意のオフライン 2D→3D 深度 / near-map 時間方向安定化モデル | [GitHub](https://github.com/RaymondWang987/NVDS) |
 
 ## 参照している依存関係

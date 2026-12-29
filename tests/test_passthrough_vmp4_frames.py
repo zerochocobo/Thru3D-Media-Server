@@ -131,8 +131,7 @@ class Vmp4FramesServedEndTests(unittest.TestCase):
 
 
 class Vmp4FramesFillerTests(unittest.TestCase):
-    def test_persistent_filler_streams_per_frame_files_and_serves_them(self) -> None:
-        import time
+    def test_persistent_filler_serves_memory_frames_without_creating_a_cache(self) -> None:
         from unittest.mock import patch
 
         import http_app.routes_media as routes_media
@@ -162,24 +161,18 @@ class Vmp4FramesFillerTests(unittest.TestCase):
                 cache_dir = Path(tmp) / "cache"
                 digest = "testdigest"
                 with (
+                    patch.object(routes_media, "RUNTIME_CACHE_DIR", cache_dir),
                     patch.object(routes_media, "PASSTHROUGH_SEEK_VMP4_SLOT_BUILD_PLACEHOLDER", True),
                     patch.object(routes_media, "acquire_matter", return_value=object()),
                     patch.object(routes_media, "release_matter", return_value=None),
                     patch.object(pynv_stream, "iter_pynv_passthrough_annexb_frames", fake_frames),
                 ):
-                    ok, ready, filler = routes_media._vmp4_frames_wait_gop(
-                        layout, cache_dir, digest, 0, "green", 3.0
-                    )
-                    self.assertTrue(ok)
-                    # The single persistent filler streams forward over BOTH GOPs
-                    # (one setup, not one per GOP). Wait for the whole run.
-                    deadline = time.time() + 3.0
-                    while time.time() < deadline and filler.state == "running":
-                        time.sleep(0.02)
-                ready = routes_media._vmp4_frames_ready_payloads(cache_dir)
-                self.assertTrue(routes_media._vmp4_frames_gop_ready(layout, 0, ready))
-                self.assertTrue(routes_media._vmp4_frames_gop_ready(layout, 1, ready))
-                # Frame files hold the converted access-unit bytes for each frame.
+                    filler = routes_media._vmp4_frames_ensure_filler(layout, digest, "green", 0)
+                    self.assertTrue(filler.done_event.wait(timeout=3.0))
+                    self.assertEqual(filler.state, "done", filler.reason)
+                self.assertFalse(cache_dir.exists())
+                self.assertEqual(filler.available(), range(layout.frame_count))
+                # Frame bytes are converted before the HTTP response reads them.
                 for i in range(layout.frame_count):
                     au = (
                         nal(32, b"v") + nal(33, b"s") + nal(34, b"p") + nal(19, bytes([i & 0xFF]))
@@ -187,19 +180,19 @@ class Vmp4FramesFillerTests(unittest.TestCase):
                         else nal(1, bytes([i & 0xFF]))
                     )
                     self.assertEqual(
-                        (cache_dir / f"frame_{i:06d}.bin").read_bytes(),
+                        filler.peek(i),
                         hevc_annexb_to_length_prefixed_sample(au),
                     )
                 # Served frame 7 bytes match its real payload.
                 fr = layout.frames[7]
                 exp = hevc_annexb_to_length_prefixed_sample(nal(1, bytes([7])))
                 got = b"".join(
-                    iter_vmp4_frames_range(layout, fr.offset, fr.offset + len(exp) - 1, payload_paths=ready)
+                    iter_vmp4_frames_range(layout, fr.offset, fr.offset + len(exp) - 1, wait_for_frame=filler.peek)
                 )
                 self.assertEqual(got, exp)
         finally:
-            for f in routes_media._vmp4_frames_fillers.values():
-                f.stop_event.set()
+            for f in list(routes_media._vmp4_frames_fillers.values()):
+                f.stop()
             routes_media._vmp4_frames_fillers.clear()
             routes_media._vmp4_frames_fillers.update(original)
 
@@ -485,11 +478,9 @@ class SeekBypassesTheFillerDebounceTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             layout = _build(Path(tmp), fps=30.0, gop=5, duration=200.0)
-            cache = Path(tmp) / "cache"
             existing = rm._Vmp4FramesFiller(
-                digest="d", cache_dir=cache, output_mode="green",
-                start_frame=100, cursor=cursor, state="running",
-                started_at=time.time(), 
+                digest="d", output_mode="green", start_frame=cursor, state="running",
+                started_at=time.time(),
             )
             # Still being read this instant: the debounce would normally hold.
             existing.last_hit_at = time.time()
@@ -500,7 +491,7 @@ class SeekBypassesTheFillerDebounceTests(unittest.TestCase):
                 patch.object(rm, "PASSTHROUGH_SEEK_VMP4_SLOT_BUILD_PLACEHOLDER", True),
                 patch.object(_threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: started.append(kw))),
             ):
-                got = rm._vmp4_frames_ensure_filler(layout, cache, "d", "green", need_gop)
+                got = rm._vmp4_frames_ensure_filler(layout, "d", "green", need_gop * layout.gop_frames)
             return existing, got, started
 
     def test_a_nearby_request_is_debounced(self) -> None:
@@ -538,7 +529,7 @@ def test_filler_failure_keeps_traceback_and_returns_matter(monkeypatch, caplog):
         raise RuntimeError("CUDA failure 700: probe failure")
 
     monkeypatch.setattr(pynv_stream, "iter_pynv_passthrough_annexb_frames", fail_frames)
-    filler = routes._Vmp4FramesFiller(digest="test", cache_dir=Path("unused"), output_mode="face_beauty")
+    filler = routes._Vmp4FramesFiller(digest="test", output_mode="face_beauty")
     layout = SimpleNamespace(fps=60, frame_count=1, frames=[SimpleNamespace(budget=1024)],
                              source_budget=False, source_path=Path("unused.mp4"), processing_settings={})
     routes._vmp4_frames_filler_worker(filler, layout)

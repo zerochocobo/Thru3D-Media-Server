@@ -63,8 +63,16 @@ def check_tensorrt_runtime_libs(lib_dir: Path | None = None) -> TensorRTRuntimeL
     directory = Path(lib_dir or tensorrt_lib_dir())
     gpu = detect_nvidia_gpu_requirement()
     sm_dll = sm_resource_name(gpu.compute_capability)
-    missing_standard = tuple(name for name in STANDARD_TRT_DLLS if not (directory / name).is_file())
-    missing_sm = tuple([sm_dll] if sm_dll and not (directory / sm_dll).is_file() else [])
+
+    def missing(name: str) -> bool:
+        path = directory / name
+        try:
+            return not path.is_file() or path.stat().st_size == 0
+        except OSError:
+            return True
+
+    missing_standard = tuple(name for name in STANDARD_TRT_DLLS if missing(name))
+    missing_sm = (sm_dll,) if sm_dll and missing(sm_dll) else ()
     return TensorRTRuntimeLibStatus(
         frozen=is_frozen_app(),
         lib_dir=directory,
@@ -129,12 +137,16 @@ def extract_required_tensorrt_libs(whl_path: Path, lib_dir: Path | None = None) 
     found: set[str] = set()
     if not names:
         return extracted
-    with zipfile.ZipFile(whl_path) as archive:
+    # Read and CRC-check every required member before publishing any library.
+    # An interrupted extraction must never leave a partial DLL marked ready.
+    with tempfile.TemporaryDirectory(dir=target_dir) as work, zipfile.ZipFile(whl_path) as archive:
         for info in archive.infolist():
             name = Path(info.filename).name
             if name not in names:
                 continue
-            target = target_dir / name
+            if not info.file_size or name in found:
+                raise RuntimeError(f"Invalid TensorRT wheel member: {name}")
+            target = Path(work) / name
             with archive.open(info) as src, target.open("wb") as dst:
                 while True:
                     chunk = src.read(1024 * 1024)
@@ -142,10 +154,13 @@ def extract_required_tensorrt_libs(whl_path: Path, lib_dir: Path | None = None) 
                         break
                     dst.write(chunk)
             found.add(name)
+        missing = tuple(sorted(names - found))
+        if missing:
+            raise RuntimeError(f"TensorRT wheel did not contain required DLLs: {', '.join(missing)}")
+        for name in sorted(found):
+            target = target_dir / name
+            os.replace(Path(work) / name, target)
             extracted.append(target)
-    missing = tuple(sorted(names - found))
-    if missing:
-        raise RuntimeError(f"TensorRT wheel did not contain required DLLs: {', '.join(missing)}")
     if sys.platform.startswith("win"):
         try:
             os.add_dll_directory(str(target_dir))
@@ -159,7 +174,9 @@ def download_and_install_tensorrt_libs(
     lib_dir: Path | None = None,
 ) -> TensorRTRuntimeLibStatus:
     temp_dir = Path(tempfile.gettempdir()) / "ptmediaserver"
-    whl = temp_dir / "tensorrt_cu12_libs-10.16.1.11-py3-none-win_amd64.whl"
-    download_tensorrt_wheel(whl, progress=progress)
-    extract_required_tensorrt_libs(whl, lib_dir=lib_dir)
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=temp_dir) as work:
+        whl = Path(work) / "tensorrt_cu12_libs-10.16.1.11-py3-none-win_amd64.whl"
+        download_tensorrt_wheel(whl, progress=progress)
+        extract_required_tensorrt_libs(whl, lib_dir=lib_dir)
     return check_tensorrt_runtime_libs(lib_dir)

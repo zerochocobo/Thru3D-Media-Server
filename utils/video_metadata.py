@@ -17,6 +17,7 @@ from typing import Literal
 
 import config
 from utils.cache_key import stat_key
+from utils.ffprobe_json import run_ffprobe_json
 from utils.gpu_requirements import detect_nvidia_gpu_requirement, parse_compute_capability
 from utils.subprocess_hidden import hidden_subprocess_kwargs
 
@@ -205,7 +206,11 @@ def probe_timing_metadata(path: Path) -> VideoTimingMetadata:
     )
 
 
-def probe_video_metadata(path: Path) -> VideoProbeMetadata:
+class VideoProbeError(RuntimeError):
+    """The input could not be inspected well enough to select a backend."""
+
+
+def probe_video_metadata(path: Path, *, strict: bool = False) -> VideoProbeMetadata:
     key = stat_key(path)
     cached = _video_probe_cache.get(key)
     if cached is not None:
@@ -232,13 +237,15 @@ def probe_video_metadata(path: Path) -> VideoProbeMetadata:
         str(path),
     ]
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, **hidden_subprocess_kwargs())
-        data = json.loads(out)
+        data = run_ffprobe_json(cmd)
         streams = data.get("streams") or []
-        video = next((s for s in streams if s.get("codec_type") == "video"), streams[0] if streams else {})
+        # -select_streams v:0 restricts the result even when codec_type is absent.
+        video = next((s for s in streams if s.get("codec_type", "video") == "video"), {})
         audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
         fmt = data.get("format") or {}
-    except Exception:
+    except (OSError, RuntimeError, ValueError, AttributeError, TypeError) as exc:
+        if strict:
+            raise VideoProbeError(f"{ffprobe}: {exc}") from exc
         video = {}
         audio = {}
         fmt = {}
@@ -302,7 +309,11 @@ def probe_video_metadata(path: Path) -> VideoProbeMetadata:
             fps_diff_ratio=diff_ratio,
         ),
     )
-    _video_probe_cache[key] = meta
+    if meta.codec.codec_name and width > 0 and height > 0:
+        _video_probe_cache[key] = meta
+    elif strict:
+        reason = "missing codec or dimensions" if video else "no video stream"
+        raise VideoProbeError(f"{ffprobe}: {reason}")
     return meta
 
 
@@ -363,10 +374,22 @@ def _av1_decode_gpu_capability() -> tuple[str, str, float | None]:
     return gpu, cc_text, parse_compute_capability(cc_text)
 
 
+@lru_cache(maxsize=64)
+def cfr_rate(fps: float) -> Fraction:
+    """Recover the rational ffprobe rate, including 24000/1001 and 60000/1001."""
+    rate = Fraction(fps)
+    common = rate.limit_denominator(1001)
+    if abs(float(common) - fps) <= 0.0000005:  # rounded six-place encoder rate
+        return common
+    return rate.limit_denominator(1_000_000)
+
+
 def cfr_source_index(out_index: int, source_fps: float, output_fps: float) -> int:
     if source_fps <= 0 or output_fps <= 0:
         return int(out_index)
-    return int(round(out_index * source_fps / output_fps))
+    if source_fps == output_fps:
+        return int(out_index)
+    return round(out_index * cfr_rate(source_fps) / cfr_rate(output_fps))
 
 
 _video_probe_cache: dict[tuple[str, int, int], VideoProbeMetadata] = {}

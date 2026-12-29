@@ -1,8 +1,8 @@
-"""Offline 2D -> VR/3D page (DA3 depth based).
+"""Offline 2D -> VR/3D page (player video pipeline).
 
 Sibling of :class:`ui.pages.offline_page.OfflinePage`. Drives ``offline/two_dvr.py``
 (via :class:`ui.services.offline_process.TwoDvrProcess`) to turn flat 2D video into
-SBS left/right VR using DA3 monocular depth. Reuses the offline page's time-range /
+SBS left/right VR using monocular depth. Reuses the offline page's time-range /
 segment helpers so the single-clip timing UI matches.
 """
 from __future__ import annotations
@@ -48,16 +48,12 @@ from ui.pages.offline_page import (
     _resolve_time_segments,
     _serialize_time_segments,
 )
-from ui.settings import quality_speed_preset, quality_speed_value
+from ui.settings import DEFAULTS, TWO_DVR_STRENGTH_OPTIONS, quality_speed_preset, quality_speed_value
+from utils.player_models import OFFLINE_DEFAULT, VIDEO_MODELS, label
 from utils.video_metadata import probe_video_metadata
 
 _SETTINGS_TIME_SEGMENTS_KEY = "two_dvr_single_time_segments"
-_UI_TWO_DVR_HOLE_FILL = "soft_shift"
-_TWO_DVR_STRENGTH_OPTIONS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
-# UI temporal-stability tiers. The single "nvds" entry uses the default NVDS
-# resolution (512x288); the higher-quality 672x384 tier is reachable via the
-# --nvds-res CLI flag but is intentionally not surfaced in the UI.
-_TWO_DVR_DEPTH_STABILIZERS = ("default", "nvds")
+_FILL_MODES = ("layered", "stretch")
 
 
 class TwoDvrPage(QWidget):
@@ -99,6 +95,11 @@ class TwoDvrPage(QWidget):
         header = QHBoxLayout()
         header.addWidget(self.title_label)
         header.addStretch(1)
+        self.trt_configure = QPushButton()
+        self.trt_configure.clicked.connect(self._configure_depth)
+        self.single_model.currentIndexChanged.connect(self._update_trt_button)
+        self._update_trt_button()
+        header.addWidget(self.trt_configure)
         header.addWidget(self.back_button)
         layout = QVBoxLayout(self)
         layout.addLayout(header)
@@ -118,10 +119,14 @@ class TwoDvrPage(QWidget):
 
     def _model_combo(self) -> QComboBox:
         combo = _fit_combo(QComboBox())
+        for key in VIDEO_MODELS:
+            combo.addItem(label(key), key)
         combo.addItem("", "base")
         combo.addItem("", "base_hd")
         combo.addItem("", "large_hd")
-        combo.setCurrentIndex(0)
+        index = combo.findData(self.settings.data.get("two_dvr_offline_model"))
+        combo.setCurrentIndex(index if index >= 0 else combo.findData(OFFLINE_DEFAULT))
+        combo.currentIndexChanged.connect(lambda: self._save_render_choice("model", combo))
         return combo
 
     def _projection_combo(self) -> QComboBox:
@@ -141,21 +146,21 @@ class TwoDvrPage(QWidget):
         combo.currentIndexChanged.connect(self._save_quality_speed)
         return combo
 
-    def _temporal_stability_combo(self) -> QComboBox:
+    def _hole_fill_combo(self) -> QComboBox:
         combo = _fit_combo(QComboBox())
-        for value in _TWO_DVR_DEPTH_STABILIZERS:
+        for value in _FILL_MODES:
             combo.addItem("", value)
-        current = str(self.settings.data.get("two_dvr_depth_stabilizer") or "default").strip().lower()
-        idx = combo.findData(current if current in _TWO_DVR_DEPTH_STABILIZERS else "default")
+        current = str(self.settings.data.get("two_dvr_offline_hole_fill") or "layered").strip().lower()
+        idx = combo.findData(current if current in _FILL_MODES else "layered")
         combo.setCurrentIndex(max(0, idx))
-        combo.currentIndexChanged.connect(self._save_depth_stabilizer)
+        combo.currentIndexChanged.connect(lambda: self._save_render_choice("hole_fill", combo))
         return combo
 
     def _strength_combo(self) -> QComboBox:
         combo = _fit_combo(QComboBox())
-        for value in _TWO_DVR_STRENGTH_OPTIONS:
+        for value in TWO_DVR_STRENGTH_OPTIONS:
             combo.addItem("", value)
-        combo.setCurrentIndex(2)
+        combo.setCurrentIndex(combo.findData(DEFAULTS["two_dvr_live_strength"]))
         return combo
 
     def _duration_combo(self) -> QComboBox:
@@ -218,7 +223,7 @@ class TwoDvrPage(QWidget):
         self.single_projection = self._projection_combo()
         self.single_strength = self._strength_combo()
         self.single_quality_speed = self._quality_speed_combo()
-        self.single_depth_stabilizer = self._temporal_stability_combo()
+        self.single_hole_fill = self._hole_fill_combo()
         self.single_time_mode = self._time_mode_combo()
         self.single_skip = QCheckBox()
         self.single_skip.setChecked(True)
@@ -239,7 +244,7 @@ class TwoDvrPage(QWidget):
         grid.setColumnMinimumWidth(0, OFFLINE_LABEL_WIDTH)
         grid.setColumnStretch(1, 1)
         self.single_labels = {
-            key: _label() for key in ("video", "output", "model", "projection", "strength", "performance", "stability")
+            key: _label() for key in ("video", "output", "model", "projection", "strength", "performance", "hole_fill")
         }
         grid.addWidget(self.single_labels["video"], 0, 0)
         grid.addLayout(row_video, 0, 1)
@@ -253,8 +258,8 @@ class TwoDvrPage(QWidget):
         grid.addWidget(self.single_strength, 4, 1, alignment=Qt.AlignLeft)
         grid.addWidget(self.single_labels["performance"], 5, 0)
         grid.addWidget(self.single_quality_speed, 5, 1, alignment=Qt.AlignLeft)
-        grid.addWidget(self.single_labels["stability"], 6, 0)
-        grid.addWidget(self.single_depth_stabilizer, 6, 1, alignment=Qt.AlignLeft)
+        grid.addWidget(self.single_labels["hole_fill"], 6, 0)
+        grid.addWidget(self.single_hole_fill, 6, 1, alignment=Qt.AlignLeft)
         grid.addWidget(self.single_time_mode, 7, 0, alignment=Qt.AlignRight)
         grid.addLayout(self._time_row(), 7, 1)
         grid.addWidget(self.single_skip, 8, 1)
@@ -273,7 +278,7 @@ class TwoDvrPage(QWidget):
         self.batch_projection = self._projection_combo()
         self.batch_strength = self._strength_combo()
         self.batch_quality_speed = self._quality_speed_combo()
-        self.batch_depth_stabilizer = self._temporal_stability_combo()
+        self.batch_hole_fill = self._hole_fill_combo()
         self.batch_recursive = QCheckBox()
         self.batch_recursive.setChecked(True)
         self.batch_skip = QCheckBox()
@@ -292,7 +297,7 @@ class TwoDvrPage(QWidget):
         grid.setColumnMinimumWidth(0, OFFLINE_LABEL_WIDTH)
         grid.setColumnStretch(1, 1)
         self.batch_labels = {
-            key: _label() for key in ("directory", "model", "projection", "strength", "performance", "stability")
+            key: _label() for key in ("directory", "model", "projection", "strength", "performance", "hole_fill")
         }
         grid.addWidget(self.batch_labels["directory"], 0, 0)
         grid.addLayout(row_dir, 0, 1)
@@ -304,14 +309,24 @@ class TwoDvrPage(QWidget):
         grid.addWidget(self.batch_strength, 3, 1, alignment=Qt.AlignLeft)
         grid.addWidget(self.batch_labels["performance"], 4, 0)
         grid.addWidget(self.batch_quality_speed, 4, 1, alignment=Qt.AlignLeft)
-        grid.addWidget(self.batch_labels["stability"], 5, 0)
-        grid.addWidget(self.batch_depth_stabilizer, 5, 1, alignment=Qt.AlignLeft)
+        grid.addWidget(self.batch_labels["hole_fill"], 5, 0)
+        grid.addWidget(self.batch_hole_fill, 5, 1, alignment=Qt.AlignLeft)
         grid.addWidget(self.batch_recursive, 6, 1)
         grid.addWidget(self.batch_skip, 7, 1)
         grid.addLayout(actions, 8, 1)
         self.tabs.addTab(page, "")
 
     # -- TensorRT acceleration ----------------------------------------------
+
+    def _update_trt_button(self) -> None:
+        self.trt_configure.setVisible(self.single_model.currentData() in VIDEO_MODELS)
+
+    def _configure_depth(self) -> None:
+        from ui.widgets.trt_cache_dialog import TensorRTConfigDialog
+
+        model = self.single_model.currentData()
+        if model in VIDEO_MODELS:
+            TensorRTConfigDialog(self.i18n, self, model_key=model).exec()
 
     @staticmethod
     def _trt_provider() -> str:
@@ -518,30 +533,24 @@ class TwoDvrPage(QWidget):
         model: QComboBox,
         projection: QComboBox,
         strength: QComboBox,
-        depth_stabilizer: QComboBox,
+        hole_fill: QComboBox,
     ) -> list[str]:
         preset = quality_speed_preset(self.settings.data.get("offline_quality_speed"), "medium")
         args = [
             "--model", str(model.currentData()),
             "--projection", str(projection.currentData()),
-            "--hole-fill", _UI_TWO_DVR_HOLE_FILL,
+            "--hole-fill", str(hole_fill.currentData()),
             "--strength", self._strength_value(strength),
             "--max-side", "0",
             "--preset", preset.lower(),
             "--provider", self._trt_provider(),
         ]
-        stabilizer = "nvds" if str(depth_stabilizer.currentData() or "default") == "nvds" else "default"
-        args += ["--depth-stabilizer", stabilizer]
         return args
 
-    def _preflight_models(self, model_combo: QComboBox, stabilizer_combo: QComboBox) -> bool:
-        """Ensure the selected DA3 model (and NVDS files, if chosen) are present.
-
-        Missing files trigger a confirm + progress download dialog. Returns False
-        when the user cancels or a download fails, so the run is aborted.
-        """
+    def _preflight_models(self, model_combo: QComboBox) -> bool:
+        if model_combo.currentData() in VIDEO_MODELS:
+            return True  # bundled with the server
         from offline import da3_depth
-        from offline import nvds_stabilizer as nvds
         from ui.widgets.model_download_dialog import DownloadItem, ModelDownloadDialog
 
         language = getattr(self.i18n, "language", None)
@@ -551,11 +560,6 @@ class TwoDvrPage(QWidget):
         if not da3_depth.model_available(model_key):
             name, dest, urls = da3_depth.download_target(model_key, language)
             items.append(DownloadItem(label=name, dest=dest, urls=urls))
-
-        if str(stabilizer_combo.currentData() or "default") == "nvds":
-            width, height = nvds.resolve_resolution(nvds.NVDS_DEFAULT_RES)
-            for name, dest, urls in nvds.download_targets(width, height, language):
-                items.append(DownloadItem(label=name, dest=dest, urls=urls))
 
         if not items:
             return True
@@ -567,11 +571,11 @@ class TwoDvrPage(QWidget):
         if not video or not Path(video).is_file():
             self._show_time_error("offline.time_error_video_missing")
             return
-        if not self._preflight_models(self.single_model, self.single_depth_stabilizer):
+        if not self._preflight_models(self.single_model):
             return
         args = ["single", video]
         args.extend(self._render_args(
-            self.single_model, self.single_projection, self.single_strength, self.single_depth_stabilizer,
+            self.single_model, self.single_projection, self.single_strength, self.single_hole_fill,
         ))
         if str(self.single_time_mode.currentData()) == "segments":
             segments = self._validated_single_time_segments()
@@ -601,11 +605,11 @@ class TwoDvrPage(QWidget):
         if not directory or not Path(directory).is_dir():
             self._show_time_error("offline.time_error_video_missing")
             return
-        if not self._preflight_models(self.batch_model, self.batch_depth_stabilizer):
+        if not self._preflight_models(self.batch_model):
             return
         args = ["batch", directory]
         args.extend(self._render_args(
-            self.batch_model, self.batch_projection, self.batch_strength, self.batch_depth_stabilizer,
+            self.batch_model, self.batch_projection, self.batch_strength, self.batch_hole_fill,
         ))
         args.append("--recursive" if self.batch_recursive.isChecked() else "--no-recursive")
         if self.batch_skip.isChecked():
@@ -620,6 +624,7 @@ class TwoDvrPage(QWidget):
     # -- state / logging -----------------------------------------------------
 
     def set_running(self, running: bool) -> None:
+        self.trt_configure.setEnabled(not running)
         self.start_single.setEnabled(not running)
         self.start_batch.setEnabled(not running)
         self.stop_single.setEnabled(running)
@@ -644,16 +649,20 @@ class TwoDvrPage(QWidget):
                     combo.blockSignals(True)
                     combo.setCurrentIndex(idx)
                     combo.blockSignals(False)
-        stabilizer = str(self.settings.data.get("two_dvr_depth_stabilizer") or "default").strip().lower()
-        if stabilizer not in _TWO_DVR_DEPTH_STABILIZERS:
-            stabilizer = "default"
-        for combo in (getattr(self, "single_depth_stabilizer", None), getattr(self, "batch_depth_stabilizer", None)):
-            if isinstance(combo, QComboBox):
-                idx = combo.findData(stabilizer)
-                if idx >= 0 and combo.currentIndex() != idx:
-                    combo.blockSignals(True)
-                    combo.setCurrentIndex(idx)
-                    combo.blockSignals(False)
+        for name, default in (("model", OFFLINE_DEFAULT), ("hole_fill", "layered")):
+            self._set_render_choice(name, self.settings.data.get(f"two_dvr_offline_{name}"), default)
+        self._update_trt_button()
+
+    def _set_render_choice(self, name: str, value: str | None, default: str) -> None:
+        for scope in ("single", "batch"):
+            combo = getattr(self, f"{scope}_{name}")
+            index = combo.findData(value)
+            if index < 0:
+                index = combo.findData(default)
+            if index != combo.currentIndex():
+                combo.blockSignals(True)
+                combo.setCurrentIndex(index)
+                combo.blockSignals(False)
 
     def _save_quality_speed(self) -> None:
         sender = self.sender()
@@ -669,25 +678,18 @@ class TwoDvrPage(QWidget):
                         combo.blockSignals(False)
             self.settings.save()
 
-    def _save_depth_stabilizer(self) -> None:
-        sender = self.sender()
-        if isinstance(sender, QComboBox):
-            value = str(sender.currentData() or "default").strip().lower()
-            if value not in _TWO_DVR_DEPTH_STABILIZERS:
-                value = "default"
-            self.settings.data["two_dvr_depth_stabilizer"] = value
-            for combo in (getattr(self, "single_depth_stabilizer", None), getattr(self, "batch_depth_stabilizer", None)):
-                if isinstance(combo, QComboBox) and combo is not sender:
-                    idx = combo.findData(value)
-                    if idx >= 0 and combo.currentIndex() != idx:
-                        combo.blockSignals(True)
-                        combo.setCurrentIndex(idx)
-                        combo.blockSignals(False)
-            self.settings.save()
+    def _save_render_choice(self, name: str, combo: QComboBox) -> None:
+        value = combo.currentData()
+        self.settings.data[f"two_dvr_offline_{name}"] = value
+        self._set_render_choice(name, value, value)
+        if name == "model":
+            self._update_trt_button()
+        self.settings.save()
 
     # -- i18n ----------------------------------------------------------------
 
     def retranslate(self) -> None:
+        self.trt_configure.setText("TensorRT · " + self.i18n.t("trt.configure"))
         self.title_label.setText(self.i18n.t("button.two_dvr"))
         self.back_button.setText(self.i18n.t("button.back"))
         self.tabs.setTabText(0, self.i18n.t("offline.single_tab"))
@@ -696,26 +698,25 @@ class TwoDvrPage(QWidget):
             button.setText(self.i18n.t("button.start"))
         for button in (self.stop_single, self.stop_batch):
             button.setText(self.i18n.t("button.stop"))
-        self.single_skip.setText(self.i18n.t("offline.skip_existing"))
+        self.single_skip.setText(self.i18n.t("twodvr.skip_matching"))
         self.batch_recursive.setText(self.i18n.t("offline.recursive"))
-        self.batch_skip.setText(self.i18n.t("offline.skip_existing"))
+        self.batch_skip.setText(self.i18n.t("twodvr.skip_matching"))
         self.single_labels["video"].setText(self.i18n.t("offline.video"))
         self.single_labels["output"].setText(self.i18n.t("offline.output"))
         self.single_labels["model"].setText(self.i18n.t("twodvr.model"))
         self.single_labels["projection"].setText(self.i18n.t("twodvr.projection"))
         self.single_labels["strength"].setText(self.i18n.t("twodvr.strength"))
         self.single_labels["performance"].setText(self.i18n.t("performance.quality_speed"))
-        self.single_labels["stability"].setText(self.i18n.t("twodvr.temporal_stability"))
+        self.single_labels["hole_fill"].setText(self.i18n.t("twodvr.hole_fill"))
         self.batch_labels["directory"].setText(self.i18n.t("offline.directory"))
         self.batch_labels["model"].setText(self.i18n.t("twodvr.model"))
         self.batch_labels["projection"].setText(self.i18n.t("twodvr.projection"))
         self.batch_labels["strength"].setText(self.i18n.t("twodvr.strength"))
         self.batch_labels["performance"].setText(self.i18n.t("performance.quality_speed"))
-        self.batch_labels["stability"].setText(self.i18n.t("twodvr.temporal_stability"))
+        self.batch_labels["hole_fill"].setText(self.i18n.t("twodvr.hole_fill"))
         for combo in (self.single_model, self.batch_model):
-            combo.setItemText(0, self.i18n.t("twodvr.model_base"))
-            combo.setItemText(1, self.i18n.t("twodvr.model_base_hd"))
-            combo.setItemText(2, self.i18n.t("twodvr.model_large_hd"))
+            for key in ("base", "base_hd", "large_hd"):
+                combo.setItemText(combo.findData(key), self.i18n.t(f"twodvr.model_{key}"))
         for combo in (self.single_projection, self.batch_projection):
             combo.setItemText(0, self.i18n.t("twodvr.projection_flat3d"))
             combo.setItemText(1, self.i18n.t("twodvr.projection_hequirect"))
@@ -723,11 +724,11 @@ class TwoDvrPage(QWidget):
         for combo in (self.single_quality_speed, self.batch_quality_speed):
             for index, key in enumerate(("quality_speed.ultrafast", "quality_speed.medium", "quality_speed.veryslow")):
                 combo.setItemText(index, self.i18n.t(key))
-        for combo in (self.single_depth_stabilizer, self.batch_depth_stabilizer):
-            combo.setItemText(0, self.i18n.t("twodvr.temporal_default"))
-            combo.setItemText(1, self.i18n.t("twodvr.temporal_nvds"))
+        for combo in (self.single_hole_fill, self.batch_hole_fill):
+            combo.setItemText(0, self.i18n.t("twodvr.fill_layered"))
+            combo.setItemText(1, self.i18n.t("twodvr.fill_stretch"))
         for combo in (self.single_strength, self.batch_strength):
-            for index, value in enumerate(_TWO_DVR_STRENGTH_OPTIONS):
+            for index, value in enumerate(TWO_DVR_STRENGTH_OPTIONS):
                 combo.setItemText(index, f"{int(round(value * 100))}%")
         for index, key in enumerate((
             "offline.duration_15s",

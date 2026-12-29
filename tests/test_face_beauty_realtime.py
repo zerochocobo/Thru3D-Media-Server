@@ -7,7 +7,7 @@ import pytest
 
 from offline import face_beauty_engine as fb
 from offline.face_beauty_gpu import GpuFaceBeautyProcessor
-from pipeline.pynv_stream import _face_beauty_cfr_plan
+from pipeline.pynv_stream import _cfr_plan
 
 
 @pytest.mark.parametrize("stream_ptr", [None, 0, 12345])
@@ -73,7 +73,7 @@ def test_face_beauty_cfr_plan_caps_5994_source_at_40fps_and_keeps_seek() -> None
         duration=2046.344,
         effective_fps=lambda cap: min(60000.0 / 1001.0, float(cap)),
     )
-    source_fps, output_fps, start_out, target, initial_src = _face_beauty_cfr_plan(
+    source_fps, output_fps, start_out, target, initial_src = _cfr_plan(
         timing, 0.0, 122658, 1200.0, 40.0)
 
     assert abs(source_fps - 59.94006) < 0.001

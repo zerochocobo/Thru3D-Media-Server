@@ -29,10 +29,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from utils.player_models import LIVE_MODELS, label, live_model
 from ui import theme
 from ui.icons import question_icon
 from ui.player_support import load_player_support
-from ui.settings import DEFAULTS, LIGHT_MATCH_PRESETS
+from ui.settings import TWO_DVR_STRENGTH_OPTIONS, DEFAULTS, LIGHT_MATCH_PRESETS
 from ui.superres_targets import REALTIME_DEFAULT_TARGET, TARGET_CHOICES, target_i18n_key
 from utils.dlss5 import DLSS5_NR_PASSES_RANGE, DLSS5_RANGES
 from utils.si_filter import (
@@ -46,7 +47,7 @@ from utils.si_filter import (
 SI_TOOLBOX_URL = "https://github.com/zerochocobo/VR-Video-Toolbox-CE"
 ICON_BUTTON_SIZE = 30
 LIGHT_MATCH_DEFAULT_PRESET = str(DEFAULTS["light_match_preset"])
-TWO_DVR_STRENGTH_OPTIONS = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+
 BG_COLOR_CHOICES = (
     ("bg.neutral_gray", "808080"),
     ("bg.light_gray", "C8C8C8"),
@@ -482,13 +483,21 @@ class TwoDvrSettingsDialog(QDialog):
         self.setModal(True)
         self.setWindowTitle(self.i18n.t("home.two_dvr_toggle"))
 
+        self.model = QComboBox()
+        for key in LIVE_MODELS:
+            self.model.addItem(label(key), key)
+        self.model.setCurrentIndex(self.model.findData(live_model(settings.data.get("two_dvr_live_model"))))
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel(self.i18n.t("twodvr.model")))
+        model_row.addWidget(self.model, 1)
+
         self.strength = QComboBox()
         for value in TWO_DVR_STRENGTH_OPTIONS:
             self.strength.addItem(f"{int(round(value * 100))}%", value)
-        current = max(0.5, min(2.0, float_setting(
+        current = float_setting(
             settings.data.get("two_dvr_live_strength"),
             DEFAULTS["two_dvr_live_strength"],
-        )))
+        )
         self.strength.setCurrentIndex(min(
             range(len(TWO_DVR_STRENGTH_OPTIONS)),
             key=lambda i: abs(TWO_DVR_STRENGTH_OPTIONS[i] - current),
@@ -508,9 +517,13 @@ class TwoDvrSettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(12)
+        layout.addLayout(model_row)
         layout.addLayout(row)
         layout.addWidget(buttons)
         self.resize(430, self.sizeHint().height())
+
+    def selected_model(self) -> str:
+        return self.model.currentData()
 
     def selected_strength(self) -> float:
         return float(self.strength.currentData() or DEFAULTS["two_dvr_live_strength"])

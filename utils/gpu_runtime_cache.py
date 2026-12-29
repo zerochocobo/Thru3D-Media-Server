@@ -584,7 +584,11 @@ def warmup_gpu_runtime_cache(force: bool = False, timeout_sec: float = 300.0, ru
         verify_elapsed = 0.0
         stream = getattr(matting_mod, "_CUDA_STREAM", None)
         has_static_trt = bool(getattr(matter, "_rvm_static_trt_available", False))
-        actual_provider_kind = "trt" if has_static_trt else ("cuda" if provider_kind == "trt" else provider_kind)
+        actual_provider_kind = provider_kind
+        if has_static_trt or getattr(matter, "_rvm_trt_active", False):
+            actual_provider_kind = "trt"
+        elif provider_kind == "trt":
+            actual_provider_kind = "cuda"
         actual_step_total = startup_warmup_step_total(actual_provider_kind)
         known_slow = _is_known_slow_combo(warmup_key.compute_capability, warmup_key.onnxruntime_version)
 

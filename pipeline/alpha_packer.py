@@ -351,28 +351,6 @@ class AlphaPacker:
         *v = (unsigned char)(vf + 0.5f);
     }
 
-    __device__ bool is_alpha_layout_pixel(
-        int x, int y,
-        int out_w, int out_h,
-        int alpha_w, int alpha_h
-    ) {
-        int half_w = alpha_w >> 1;
-        int half_h = alpha_h >> 1;
-        int quarter_w = alpha_w >> 2;
-        int x_topleft = (out_w >> 1) - (half_w >> 1);
-        int y_bottomleft = out_h - half_h;
-        int x2_topleft = out_w - quarter_w;
-        int y2_topleft = out_h - half_h;
-
-        if (x >= x_topleft && x < x_topleft + half_w && y >= y_bottomleft && y < y_bottomleft + half_h) return true;
-        if (x >= x_topleft && x < x_topleft + half_w && y >= 0 && y < half_h) return true;
-        if (x >= x2_topleft && x < x2_topleft + quarter_w && y >= y2_topleft && y < y2_topleft + half_h) return true;
-        if (x >= 0 && x < quarter_w && y >= y_bottomleft && y < y_bottomleft + half_h) return true;
-        if (x >= x2_topleft && x < x2_topleft + half_w && y >= 0 && y < half_h) return true;
-        if (x >= 0 && x < quarter_w && y >= 0 && y < half_h) return true;
-        return false;
-    }
-
     __device__ bool alpha_layout_source(
         int x, int y,
         int out_w, int out_h,
@@ -653,59 +631,6 @@ class AlphaPacker:
     }
 
     extern "C" __global__
-    void blend_projected_overlay_to_fisheye(
-        unsigned char* __restrict__ out_nv12,
-        unsigned char* __restrict__ fisheye_alpha,
-        int out_w, int out_h,
-        int alpha_w, int alpha_h,
-        float radius_scale,
-        int fisheye_src_mode,
-        float src_radial_scale,
-        const unsigned char* __restrict__ rgba,
-        int overlay_w, int overlay_h,
-        int dst_x, int dst_y
-    ) {
-        int x = blockIdx.x * blockDim.x + threadIdx.x;
-        int y = blockIdx.y * blockDim.y + threadIdx.y;
-        if (x >= out_w || y >= out_h) return;
-        if (is_alpha_layout_pixel(x, y, out_w, out_h, alpha_w, alpha_h)) return;
-
-        float src_x = 0.f;
-        float src_y = 0.f;
-        bool mapped = fisheye_src_mode
-            ? fisheye_src_to_src(x, y, out_w, out_h, radius_scale, src_radial_scale, &src_x, &src_y)
-            : fisheye_to_half_equirect(x, y, out_w, out_h, radius_scale, &src_x, &src_y);
-        if (!mapped) return;
-        float ox_f = src_x - (float)dst_x;
-        float oy_f = src_y - (float)dst_y;
-        int ox = (int)floorf(ox_f + 0.5f);
-        int oy = (int)floorf(oy_f + 0.5f);
-        if (ox < 0 || oy < 0 || ox >= overlay_w || oy >= overlay_h) return;
-        int oi = (oy * overlay_w + ox) * 4;
-        float a = rgba[oi + 3] / 255.0f;
-        if (a <= 0.0f) return;
-
-        float r = rgba[oi + 0];
-        float g = rgba[oi + 1];
-        float b = rgba[oi + 2];
-        unsigned char yy, uu, vv;
-        rgb_to_yuv_limited(r, g, b, &yy, &uu, &vv);
-
-        int yi = y * out_w + x;
-        out_nv12[yi] = (unsigned char)(out_nv12[yi] * (1.0f - a) + yy * a + 0.5f);
-        unsigned char alpha_v = (unsigned char)(a * 255.f + 0.5f);
-        if (fisheye_alpha[yi] < alpha_v) {
-            fisheye_alpha[yi] = alpha_v;
-        }
-
-        if (((x | y) & 1) == 0) {
-            int uv_idx = out_w * out_h + (y >> 1) * out_w + x;
-            out_nv12[uv_idx] = (unsigned char)(out_nv12[uv_idx] * (1.0f - a) + uu * a + 0.5f);
-            out_nv12[uv_idx + 1] = (unsigned char)(out_nv12[uv_idx + 1] * (1.0f - a) + vv * a + 0.5f);
-        }
-    }
-
-    extern "C" __global__
     void overlay_alpha_packer_layout(
         const unsigned char* __restrict__ fisheye_alpha,
         int out_w, int out_h,
@@ -778,10 +703,8 @@ class AlphaPacker:
         self._project_flat3d_kernel = cp.RawKernel(self._KERNEL_SRC, "project_flat2d_3d_nv12_alpha")
         self._project_fisheye_src_kernel = cp.RawKernel(self._KERNEL_SRC, "project_fisheye_src_nv12_alpha")
         self._overlay_kernel = cp.RawKernel(self._KERNEL_SRC, "overlay_alpha_packer_layout")
-        self._blend_projected_overlay_kernel = cp.RawKernel(self._KERNEL_SRC, "blend_projected_overlay_to_fisheye")
         self._g_alpha = None
         self._g_fisheye_alpha = None
-        self._g_overlay = None
 
     def output_size(self, src_w: int, src_h: int) -> tuple[int, int]:
         return alpha_output_size(src_w, src_h)
@@ -801,47 +724,15 @@ class AlphaPacker:
     def projection_mode(self, src_w: int, src_h: int) -> str:
         return self.projection_mode_static(src_w, src_h, getattr(self, "src_fisheye_fov", 0.0))
 
-    def _blend_one_projected_subtitle(self, out_nv12, h: int, w: int, alpha_w: int, alpha_h: int, subtitle_overlay) -> None:
-        cp = self._cp
-        rgba, left, top = subtitle_overlay
-        if rgba.size <= 0:
+    def _blend_projected_subtitles(self, out_nv12, h, w, alpha_w, alpha_h, subtitle_overlay):
+        if not subtitle_overlay:
             return
-        if self._g_overlay is None or self._g_overlay.shape != rgba.shape:
-            self._g_overlay = cp.empty(rgba.shape, dtype=cp.uint8)
-        self._g_overlay.set(rgba)
-        overlay_h, overlay_w = int(rgba.shape[0]), int(rgba.shape[1])
-        block = (16, 16, 1)
-        grid = ((w + block[0] - 1) // block[0], (h + block[1] - 1) // block[1], 1)
-        self._blend_projected_overlay_kernel(
-            grid,
-            block,
-            (
-                out_nv12,
-                self._g_fisheye_alpha,
-                np.int32(w),
-                np.int32(h),
-                np.int32(alpha_w),
-                np.int32(alpha_h),
-                np.float32(self.radius_scale),
-                np.int32(1 if getattr(self, "src_fisheye_fov", 0.0) > 0.0 else 0),
-                np.float32(getattr(self, "src_radial_scale", 1.0)),
-                self._g_overlay,
-                np.int32(overlay_w),
-                np.int32(overlay_h),
-                np.int32(left),
-                np.int32(top),
-            ),
-        )
+        from pipeline.gpu_subtitles import blend_tiles
 
-    def _blend_projected_subtitles(self, out_nv12, h: int, w: int, alpha_w: int, alpha_h: int, subtitle_overlay) -> None:
-        if subtitle_overlay is None:
-            return
-        if isinstance(subtitle_overlay, list):
-            overlays = subtitle_overlay
-        else:
-            overlays = [subtitle_overlay]
-        for overlay in overlays:
-            self._blend_one_projected_subtitle(out_nv12, h, w, alpha_w, alpha_h, overlay)
+        # Tiles already use the output lens. Do not distort them again with
+        # the source-video projection (which can even be flat or a different FOV).
+        tiles = subtitle_overlay if isinstance(subtitle_overlay, list) else [subtitle_overlay]
+        blend_tiles(out_nv12, tiles, w, h, mask=self._g_fisheye_alpha, layout=(alpha_w, alpha_h))
 
     def pack_uploaded(self, alpha, h: int, w: int, subtitle_overlay=None, out_h: int | None = None, out_w: int | None = None):
         cp = self._cp
@@ -998,6 +889,10 @@ class AlphaPacker:
                 out_nv12,
             ),
         )
+        # NVENC can read Y before the mask lands and UV afterwards. The pack
+        # kernels run on CuPy's current stream, which may differ from the
+        # matting stream that offline and streaming encoders wait for.
+        cp.cuda.get_current_stream().synchronize()
         return out_nv12
 
     def pack_gpu_nv12_frame(

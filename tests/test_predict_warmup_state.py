@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 import unittest
 from dataclasses import asdict
 from io import StringIO
@@ -208,18 +207,26 @@ class StartupStatusTests(unittest.TestCase):
                 configure_startup_plan([])
 
     def test_heartbeat_uses_learned_plan_estimate_instead_of_callsite_constant(self) -> None:
-        with TemporaryDirectory() as tmp:
+        with (
+            TemporaryDirectory() as tmp,
+            patch("utils.startup_status.time") as clock,
+            patch("utils.startup_status.threading") as workers,
+        ):
+            # Advance a single heartbeat by exactly 0.5 s regardless of host load.
+            clock.time.return_value = 1000.0
+            workers.Event.return_value.wait.side_effect = [False, True]
             history_path = Path(tmp) / "startup_timings.json"
             history_path.write_text(json.dumps({"media_index": 2.0}), encoding="utf-8")
             try:
                 configure_startup_plan([("media_index", 15.0)], history_path=history_path)
                 set_startup_phase("starting", step="media_index")
                 start_heartbeat(0.1, baseline_progress=0.0, ceiling_progress=0.95)
-                time.sleep(0.7)
+                workers.Thread.return_value.start.assert_called_once()
+                clock.time.return_value += 0.5
+                workers.Thread.call_args.kwargs["target"]()
                 state = get_startup_state()
-                self.assertGreater(state["progress"], 0.1)
-                self.assertLess(state["progress"], 0.6)
-                self.assertGreater(state["eta_sec"], 0.5)
+                self.assertAlmostEqual(state["progress"], 0.25)
+                self.assertEqual(state["eta_sec"], 1.5)
             finally:
                 stop_heartbeat()
                 configure_startup_plan([])

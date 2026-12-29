@@ -19,6 +19,7 @@ import http_app.routes_media as routes_media
 from media_library import MediaLibrary, build_media_roots
 from utils.media_index import IndexedVideo, MediaIndex
 from utils.subtitles import find_external_subtitles
+from utils.two_dvr_manifest import conversion_spec, current_two_dvr_target, save_conversion_spec
 
 
 NS = {
@@ -148,6 +149,38 @@ def test_cached_browse_tracks_subtitle_creation_replacement_and_removal(server):
     assert "captioninfo.sec" not in client.head("/media/movie.mp4").headers
 
 
+def test_stereo_listing_tracks_manifest_publication_and_burn_in(server, monkeypatch):
+    root, client, _ = server
+    monkeypatch.setattr(config, "ROOT", root)
+    monkeypatch.setattr(config, "SUBTITLE_EXTS", (".srt",))
+    monkeypatch.setattr(cds, "PASSTHROUGH_OUTPUT_MODE", "two_dvr")
+    monkeypatch.setattr(cds, "PASSTHROUGH_SEEK_ENABLED", True)
+    monkeypatch.setattr(cds, "PASSTHROUGH_SEEK_DLNA", True)
+    monkeypatch.setattr(cds, "PASSTHROUGH_SEEK_VMP4", True)
+    monkeypatch.setattr(cds, "PASSTHROUGH_SEEK_VMP4_BACKEND", "slot_frames")
+    cds.get_media_index()._video_for.return_value = IndexedVideo(
+        duration=3.0, width=1280, height=720, fps=30, backend_verdict="pynv_hevc")
+    source = root / "movie.mp4"
+    source.write_bytes(b"source")
+    target = current_two_dvr_target(source)
+    target.write_bytes(b"export")
+    source.with_suffix(".srt").write_bytes(SRT)
+    args = SimpleNamespace(model=config.TWO_DVR_MODEL, hole_fill=config.TWO_DVR_HOLE_FILL,
+                           strength=config.TWO_DVR_STRENGTH, eye_distance=config.TWO_DVR_EYE_DISTANCE_MM,
+                           projection="flat3d", start=0, duration=0)
+
+    def has_seek_entry():
+        items = browse(client).findall("d:item", NS)
+        return any(item.attrib["id"].startswith("s3_") for item in items)
+
+    assert has_seek_entry()
+    save_conversion_spec(target, conversion_spec(source, args))
+    assert not has_seek_entry()
+    monkeypatch.setattr(config, "SUBTITLE_ENABLE", True)
+    assert has_seek_entry()
+    assert routes_media._vmp4_mode_candidate(source, "two_dvr", None) is None
+
+
 @pytest.mark.parametrize("suffix,mime,payload", [
     ("ass", "application/x-ass", (
         "[Script Info]\nScriptType: v4.00+\n\n[Events]\n"
@@ -262,3 +295,44 @@ def test_multi_root_subtitle_keys_and_identical_movie_names(server):
         for folder, caption in zip((root, other_root), captions):
             video_url = "/media/" + quote(library.path_to_key(folder / "movie.mp4"))
             assert client.head(video_url).headers["captioninfo.sec"] == caption
+
+
+def test_passthrough_seek_entry_lists_and_heads_the_same_sidecar_subtitles(server):
+    root, client, library = server
+    video = root / "movie.mp4"
+    video.write_bytes(b"video")
+    video.with_suffix(".srt").write_bytes(SRT)
+    with (
+        patch.object(cds, "PASSTHROUGH_OUTPUT_MODE", "alpha"),
+        patch.object(cds, "PASSTHROUGH_SEEK_ENABLED", True),
+        patch.object(cds, "PASSTHROUGH_SEEK_DLNA", True),
+        patch.object(cds, "estimate_for_media", return_value=(1024, 20_000_000, None)),
+        patch.object(cds, "_hide_passthrough_for_path", return_value=False),
+    ):
+        cds.clear_dir_items_cache()
+        items = browse(client).findall("d:item", NS)
+    plain = next(item for item in items if "/media/" in item.find("d:res", NS).text)
+    seek = next(item for item in items if "/passthrough_seek/" in item.find("d:res", NS).text)
+    caption = plain.find("sec:CaptionInfoEx", NS).text
+    # The virtual file keeps the source timeline, so it offers the same track.
+    assert seek.find("sec:CaptionInfoEx", NS).text == caption
+    assert [res.text for res in seek.findall("d:res", NS)[1:]] == [res.text for res in plain.findall("d:res", NS)[1:]]
+    with (
+        patch.object(routes_media, "probe_cached", return_value=SimpleNamespace(duration=2.0, width=1920, height=1080, fps=24)),
+        patch.object(routes_media, "estimate_for_media", return_value=(1024, 20_000_000, SimpleNamespace(source="test"))),
+    ):
+        headers = routes_media._seek_headers(
+            path=video, duration=2.0, codec="hevc", total=1024, start_sec=0.0,
+            range_header=None, include_length=True, container="mp4",
+        )
+    assert headers["CaptionInfo.sec"] == caption
+    video.with_suffix(".srt").unlink()
+    with (
+        patch.object(routes_media, "probe_cached", return_value=SimpleNamespace(duration=2.0, width=1920, height=1080, fps=24)),
+        patch.object(routes_media, "estimate_for_media", return_value=(1024, 20_000_000, SimpleNamespace(source="test"))),
+    ):
+        headers = routes_media._seek_headers(
+            path=video, duration=2.0, codec="hevc", total=1024, start_sec=0.0,
+            range_header=None, include_length=True, container="mp4",
+        )
+    assert "CaptionInfo.sec" not in headers

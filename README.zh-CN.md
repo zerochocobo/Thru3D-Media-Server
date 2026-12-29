@@ -16,7 +16,7 @@ Thru3D媒体服务器 的目标是让所有VR视频都可以透视，实现混�
 
 Thru3D媒体服务器 是 Thru3D 系列的 Windows 媒体服务端，与 Thru3D Media Player 配套使用，也支持其他兼容的 DLNA 播放器。
 
-Windows 打包程序名为 `Thru3D_Media_Server.exe`，输出目录为 `dist/Thru3D_Media_Server/`。
+Windows 打包程序名为 `Thru3D_Media_Server.exe`，默认输出目录为 `build/package/dist/Thru3D_Media_Server/`。
 
 ## 项目起源
 
@@ -34,8 +34,8 @@ Windows 打包程序名为 `Thru3D_Media_Server.exe`，输出目录为 `dist/Thr
 - 实时透视流内嵌字幕
 - 绿幕模式与 Alpha 直通模式
 - 离线透视视频生成
-- 基于 DA3 深度和 GPU 立体渲染的实时与离线 2D 转 3D / VR
-- 2D 转 3D 可选深度稳定，包括内置时域稳定和面向离线 16:9 任务的 NVDS ONNX 稳定
+- 平面视频转 3D 或 VR 使用播放器同款视频深度模型（默认 Thru3D，可选 ZipDepth），按镜头稳定深度。
+- 实时播放默认使用 384×224 的深度输入和边缘拉伸，可在首页的 2D 转 3D 设置中切换到 512×288。离线导出默认使用 512×288 和分层补洞，也可选择 1024×576 或切换到拉伸。
 - 面向符合条件的2D与VR源视频的实时/离线 NVIDIA RTX视频超分，支持自适应“8K VR / 4K 2D”输出
 - 2:1 SBS VR左右眼全GPU处理，离线4K VR转8K VR可输出8192x4096 HEVC
 - 超分目标提供 原生1x / 2K / 4K / 6K VR / 8K VR，其中原生1x在源分辨率上增强而不放大
@@ -70,12 +70,21 @@ Windows 打包程序名为 `Thru3D_Media_Server.exe`，输出目录为 `dist/Thr
 
 原始视频的外挂字幕独立于实时字幕烧录开关。播放器仍需支持 DLNA 字幕发现，服务端元数据无法强制不支持的播放器加载字幕。字幕文件按原始字节提供，不自动转换编码。
 
+## VR 硬字幕和离线成片
+
+- 烧录读取同名的 `.ass` 或 `.srt`。VR180 和鱼眼画面使用同一个字幕平面，左右眼分别投影。向右框选增大 Yaw，向上框选增大 Pitch。服务端按 63 mm 瞳距计算，字幕固定在视频中，不能跟随头部转动。平面 2D 转 3D 直接在每眼画面里排字。
+- 实时默认 Thru3D 384×224，文件转换默认 Thru3D 512×288。拉伸和分层补洞使用播放器的场景稳定算法。旧参数 `--temporal-window` 仅兼容 0，其他旧时域选项仅供传统 DA3 渲染器使用。
+- 离线 2D 转 3D 在视频旁保存 `.mp4.2dvr.json` 转换记录。勾选跳过时会核对原片、参数、分段和成片。重新转换旧版无记录文件或更改参数时，会更新同名目标。要保留多个版本，请使用不同的输出目录。
+- 预览、拼接片段及不匹配的成片不会关闭原片的实时和跳转入口。只有可复用的完整成片才会替代对应入口。需要烧录外挂字幕时仍提供在线转换。
+
 ## 运行要求
 
 - Windows 10 / 11
 - Python 3.12
 - NVIDIA GPU，用于GPU处理链路。粗略建议使用RTX 20系列及以上；RTX VSR还要求显卡和驱动支持NVIDIA RTX Video。具体型号请查询NVIDIA官方列表：<https://developer.nvidia.com/cuda/gpus>。推荐显存：实时服务器、RVM离线生成和普通DA3 2D转3D建议6 GB以上，MatAnyone2 / SAM3离线流程建议约15 GB以上。HD/Large DA3、NVDS和8K超分属于高负载离线流程。
-- FFmpeg / FFprobe
+- FFmpeg / FFprobe。从源码运行时，将两者加入 `PATH`。Windows 发行版优先使用 `pt_core.exe` 同目录的 `ffmpeg.exe` 和 `ffprobe.exe`。打包时从 `.base/Thru3D_Media_Server/` 读取这两个文件，也可用 `PT_FFMPEG_BIN` 指定它们所在的目录。
+
+离线抠图若对多个文件都报 `codec=unknown` 和 `size=0x0`，请先在安装目录用 PowerShell 执行 `.\ffprobe.exe -v error -select_streams v:0 -show_entries stream=codec_name,width,height "视频完整路径"`。若程序无法启动，请恢复上述两个工具。若只对个别文件报错，请检查输出中的文件路径和读取错误。MatAnyone2 和 SAM3 的模型安装说明分别见 `models/get_matanyone2_model_readme.txt` 和 `models/sam3_onnx/download_sam3-onnx-models.txt`。
 
 性能提示：4K SBS VR以超高质量转换到8K VR对GPU要求极高，RTX 5060 Ti实测处理速度约23–24 FPS。低端显卡建议降低“目标质量”，或在全局设置中降低“输出FPS”；NVENC P1只控制编码速度，与NGX目标质量不同。
 
@@ -84,6 +93,8 @@ Windows 打包程序名为 `Thru3D_Media_Server.exe`，输出目录为 `dist/Thr
 ```bash
 uv run python main.py
 ```
+
+从源码运行 2D 转 3D 时，首次使用需要 Visual Studio C++ x64 生成工具编译深度稳定器。Windows 发行版随附编译好的 DLL。
 
 启动桌面 UI：
 
@@ -146,7 +157,8 @@ netsh advfirewall firewall add rule name="PTServer SSDP Private" dir=in action=a
 - 媒体根目录必须是本地路径。支持映射成本地盘符/目录的云盘，不支持UNC网络共享根路径。
 - `PT_PASSTHROUGH_OUTPUT_MODE` 支持 `none`、`green`、`alpha`、`two_dvr`、`superres`，也支持 `green,alpha,two_dvr,superres` 这类逗号分隔组合；旧的 `all` 表示 green + alpha
 - Alpha 模式下虚拟条目标题为 `Alpha Passthrough`
-- 实时 2D 转 3D 使用 `PT_TWO_DVR_MODEL`、`PT_TWO_DVR_STRENGTH` 和相关 `PT_TWO_DVR_*` 设置；离线 2D 转 3D / VR 在桌面 UI 中提供模型、画质速度、时域稳定和“目标文件存在则跳过”等控制。
+- 可跳转虚拟 MP4 默认使用 `slot_frames`。编码视频帧只在内存中暂存，每个任务最多 128 MiB、2,048 帧，默认同时保留一个任务。通常向前预编码约 2 秒，停止读取 30 秒后释放缓冲。回拖到缓冲范围外会从附近的关键帧重新编码，可能需要短暂等待。旧版 `runtime_cache/vmp4_frames` 下的 `frame_*.bin` 已不再使用，可在停服后删除。小型编码模板、同传音轨和离线成片另行管理。
+- `PT_TWO_DVR_STRENGTH` 控制实时 3D 强度。离线单文件与批量转换均可选择深度模型、立体渲染方式和输出投影。
 - 实时超分使用 `PT_RTX_VSR_TARGET_HEIGHT`、`PT_RTX_VSR_QUALITY` 和 `PT_RTX_VSR_HDR_LOOK`。自适应4096目标对识别出的2:1 SBS VR输出8192x4096，对普通2D输出3840x2160。HDR观感设为 `truehdr` 只影响离线任务，实时链路保持SDR观感。
 - 同名 `.si.wav` 文件会启用 `[SI]` DLNA入口。实时播放通过 `/si_live` 输出 MPEG-TS；选择虚拟 MP4 播放时使用 `/media_si`，复制原视频样本并搭配混音 AAC 音轨。
 - 工具箱可在生成同声/克隆音频后提前输出同名 `.si.mix.m4a` 和 `.si.mix.json`。虚拟 MP4 会校验输入文件、混音规则和输出音轨，再直接使用预生成 AAC，跳过整片混音编码。普通 SI 需匹配服务器默认参数；带 `.si.duck.wav` 的配音匹配配音模式固定参数。文件过期、损坏或设置不匹配时自动走原有音频缓存/转换流程；请保留原 `.si.wav` 和可选的 `.si.duck.wav`。
@@ -188,7 +200,9 @@ Thru3D媒体服务器 本身不训练抠像模型，只使用下列上游项目�
 | Robust Video Matting (RVM) | 实时主抠像路径，包括 `rvm_mobilenetv3_fp32.onnx` 和 `rvm_resnet50_fp32.onnx` | [GitHub](https://github.com/PeterL1n/RobustVideoMatting) |
 | MatAnyone2 | 离线转换与实验流程中使用的更慢但通常更高质量的抠像路径 | [GitHub](https://github.com/pq-yang/MatAnyone2) |
 | Segment Anything Model 3 (SAM 3) | 用于高质量离线Alpha预处理流程的可选辅助分割模型 | [GitHub](https://github.com/facebookresearch/sam3) |
-| Depth Anything 3 (DA3) | 实时与离线 2D 转 3D / VR 使用的单目深度模型 | [GitHub](https://github.com/ByteDance-Seed/Depth-Anything-3) |
+| Thru3D 深度模型 | 本项目自训的视频深度模型（384×224 / 512×288），默认使用；编码器为 MobileNetV4（Apache-2.0） | — |
+| ZipDepth | 随附的视频深度模型（384×224 / 512×288 / 1024×576） | [GitHub](https://github.com/fabiotosi92/ZipDepth) |
+| Depth Anything 3 (DA3) | 可选的离线单目深度模型 | [GitHub](https://github.com/ByteDance-Seed/Depth-Anything-3) |
 | NVDS | 面向 16:9 源的离线 2D 转 3D 深度 / near-map 时域稳定器 | [GitHub](https://github.com/RaymondWang987/NVDS) |
 
 ## 引用的依赖

@@ -39,9 +39,9 @@ def _runtime_dll_candidates(env: dict[str, str]) -> list[Path]:
         nvrtc_bin = nvidia_root / "cuda_nvrtc" / "bin"
         if nvrtc_bin.exists():
             candidates.append(nvrtc_bin)
-        # ORT CUDA EP needs cudnn64_9/cublas64_12; use the pip wheels
-        # (nvidia-cudnn-cu12 etc.) instead of relying on a system PATH entry.
-        for name in ("cudnn", "cublas"):
+        # Register ORT's complete CUDA dependency set. A wheel-only CUDA_PATH
+        # contains cudart but not cuFFT, so even TRT can fall back to CPU.
+        for name in ("cudnn", "cublas", "cuda_runtime", "cufft", "nvjitlink"):
             lib_bin = nvidia_root / name / "bin"
             if lib_bin.exists():
                 candidates.append(lib_bin)

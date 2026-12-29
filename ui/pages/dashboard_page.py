@@ -8,6 +8,7 @@ from PySide6.QtCore import QPoint, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
+    QInputDialog,
     QGridLayout,
     QHBoxLayout,
     QLabel,
@@ -24,7 +25,6 @@ from ui.dialogs.feature_dialogs import (
     FaceBeautySettingsDialog,
     GreenScreenSettingsDialog,
     LightMatchSettingsDialog,
-    PlayerSupportDialog,
     RmSettingsDialog,
     SIHelpDialog,
     SISettingsDialog,
@@ -97,6 +97,7 @@ def _detect_lan_ip() -> str:
 
 class DashboardPage(QWidget):
     open_subtitle_page = Signal()
+    matte_changed = Signal()
 
     def __init__(self, i18n, settings) -> None:
         super().__init__()
@@ -144,7 +145,7 @@ class DashboardPage(QWidget):
 
         self.cards: dict[str, FeatureCard] = {
             "green": FeatureCard("green_screen"),
-            "alpha": FeatureCard("alpha", configurable=False, with_help=True),
+            "alpha": FeatureCard("alpha", configurable=True),
             "alpha2d": FeatureCard("alpha"),
             "face_beauty": FeatureCard("face_beauty"),
             "two_dvr": FeatureCard("two_dvr"),
@@ -221,7 +222,7 @@ class DashboardPage(QWidget):
         self.cards["si"].toggled.connect(self._toggle_si)
         self.cards["light"].toggled.connect(self._toggle_light_match)
         self.cards["green"].configure_requested.connect(self._configure_green)
-        self.cards["alpha"].help_requested.connect(lambda: PlayerSupportDialog(self.i18n, self).exec())
+        self.cards["alpha"].configure_requested.connect(self._configure_matte)
         self.cards["alpha2d"].configure_requested.connect(self._configure_alpha)
         self.cards["superres"].configure_requested.connect(self._configure_superres)
         self.cards["dlss5"].configure_requested.connect(self._configure_dlss5)
@@ -356,6 +357,21 @@ class DashboardPage(QWidget):
 
     # ---- configure handlers ----
 
+    def _configure_matte(self) -> None:
+        from utils.realtime_matte import REALTIME_CHOICES, selected_matte
+
+        keys = REALTIME_CHOICES
+        labels = [self.i18n.t("performance." + key) for key in ("rvm_standard", "lite512")]
+        current = selected_matte(self.settings.data.get("realtime_matte"))
+        choice, accepted = QInputDialog.getItem(
+            self, self.i18n.t("dashboard.configure_model"), self.i18n.t("performance.realtime_matte"),
+            labels, keys.index(current), False,
+        )
+        if accepted and choice != labels[keys.index(current)]:
+            self.settings.data["realtime_matte"] = keys[labels.index(choice)]
+            self.settings.save()
+            self.matte_changed.emit()
+
     def _configure_green(self) -> None:
         dialog = GreenScreenSettingsDialog(self.i18n, self.settings, self)
         if dialog.exec() != GreenScreenSettingsDialog.DialogCode.Accepted:
@@ -377,7 +393,7 @@ class DashboardPage(QWidget):
         dialog = TwoDvrSettingsDialog(self.i18n, self.settings, self)
         if dialog.exec() != TwoDvrSettingsDialog.DialogCode.Accepted:
             return
-        self.apply_two_dvr_strength(dialog.selected_strength())
+        self.apply_two_dvr_settings(dialog.selected_model(), dialog.selected_strength())
 
     def _configure_superres(self) -> None:
         dialog = SuperResSettingsDialog(self.i18n, self.settings, self)
@@ -397,10 +413,8 @@ class DashboardPage(QWidget):
         self.settings.save()
         self._update_summaries()
 
-    def apply_two_dvr_strength(self, strength: float) -> None:
-        # The realtime 2D->VR path only exposes strength; model/hole-fill/eye
-        # distance stay pinned to the supported defaults.
-        self.settings.data["two_dvr_live_model"] = DEFAULTS["two_dvr_live_model"]
+    def apply_two_dvr_settings(self, model: str, strength: float) -> None:
+        self.settings.data["two_dvr_live_model"] = model
         self.settings.data["two_dvr_live_hole_fill"] = DEFAULTS["two_dvr_live_hole_fill"]
         self.settings.data["two_dvr_live_eye_distance"] = DEFAULTS["two_dvr_live_eye_distance"]
         self.settings.data["two_dvr_live_strength"] = float(strength)

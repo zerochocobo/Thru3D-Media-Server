@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#071621"/><stop offset=".58" stop-color="#0c3040"/><stop offset="1" stop-color="#07525b"/></linearGradient>
+<linearGradient id="ring" x1=".15" y1="1" x2=".9" y2="0"><stop stop-color="#087c89"/><stop offset=".5" stop-color="#32d7bb"/><stop offset="1" stop-color="#bbfff0"/></linearGradient>
+<linearGradient id="ivory" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff9db"/><stop offset="1" stop-color="#e0b978"/></linearGradient>
+<linearGradient id="distant" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#90cbbd"/><stop offset="1" stop-color="#236676"/></linearGradient>
+<linearGradient id="near" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff7db"/><stop offset="1" stop-color="#9bcfc0"/></linearGradient>
+</defs><rect width="1024" height="1024" rx="215.04" fill="url(#bg)"/><g transform="translate(512 512) scale(1.05) translate(-512 -512)"><g>
+<path d="M739 284A322 322 0 1 0 818 609" fill="none" stroke="url(#ring)" stroke-width="62" stroke-linecap="round"/>
+<path d="M788 263 839 357 735 341Z" fill="url(#ivory)"/>
+<path d="M278 552C313 534 322 494 350 501C368 505 378 457 401 454C418 453 421 470 437 465C464 454 478 383 505 375C524 369 533 411 547 420C558 428 567 417 579 428C597 442 598 483 618 486C638 489 643 457 660 464C679 473 681 515 720 552Z" fill="url(#distant)"/>
+<path d="M290 598C324 581 325 546 350 539C369 531 378 562 395 554C415 543 429 482 454 479C474 475 482 499 493 497C508 494 506 454 523 453C543 452 549 517 572 522C589 527 599 554 619 556C640 558 668 529 683 539C704 551 713 580 742 598Z" fill="url(#near)"/>
+<path d="M351 570C397 547 424 564 462 558C501 552 546 550 581 558C536 559 510 568 481 569C430 570 407 561 351 570ZM446 502C458 486 463 489 470 504L484 521C465 509 458 507 446 502Z" fill="#eff9e8" opacity=".76"/>
+<path d="M471 443Q490 412 501 398M550 466Q558 449 568 450" fill="none" stroke="#c7ecda" stroke-opacity=".55" stroke-width="7" stroke-linecap="round"/>
+<path d="M307 607Q432 585 565 607T724 607M333 639Q437 618 533 638" fill="none" stroke="#a8e8d5" stroke-width="8" stroke-linecap="round"/>
+<path d="M521 573C625 578 655 602 583 629C502 658 458 665 495 684C529 702 595 703 657 728C583 746 448 748 379 725C419 709 447 700 434 687C404 660 450 645 539 620C594 603 599 589 521 573Z" fill="url(#ivory)"/>
+</g></g></svg>

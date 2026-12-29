@@ -67,11 +67,11 @@ from utils.logger import get
 from utils.media_index import IndexedChild, get_media_index
 from utils.offline_outputs import (
     has_offline_passthrough_output,
-    has_offline_two_dvr_output,
     is_offline_passthrough_output_name,
 )
+from utils.two_dvr_manifest import reusable_two_dvr_output
 from utils.runtime_settings import get_face_beauty, get_rm, get_si_mix
-from utils.subtitles import SRT_DLNA_MIME, SubtitleTrack, caption_url, find_external_subtitles
+from utils.subtitles import SRT_DLNA_MIME, SubtitleTrack, caption_url, find_external_subtitles, subtitle_output_enabled
 from utils.video_metadata import probe_video_metadata, select_backend
 from utils.rtx_vsr import is_native_target, source_exceeds_target_resolution
 from utils.vr_naming import (
@@ -578,9 +578,7 @@ def _video_item_count(path: Path, child: IndexedChild | None = None) -> int:
         mode for mode in _passthrough_modes()
         if (mode != "superres" or _superres_dlna_enabled(path, width, height, child))
         and (mode != "dlss5" or _dlss5_dlna_enabled(path, width, height, child))
-        and (mode != "two_dvr" or (
-            _is_two_d_source(path, width, height) and width <= 4096
-            and not has_offline_two_dvr_output(path)))
+        and (mode != "two_dvr" or _two_dvr_dlna_enabled(path, width, height))
     ]
     passthrough_modes = len(passthrough_modes_list)
     rm_items = 1 if _rm_dlna_enabled(path, width, height) else 0
@@ -1311,6 +1309,14 @@ def _is_two_d_source(path: Path, width: int = 0, height: int = 0) -> bool:
     )
 
 
+def _two_dvr_dlna_enabled(path: Path, width: int, height: int, siblings: list[Path] | None = None) -> bool:
+    return (
+        width <= 4096
+        and _is_two_d_source(path, width, height)
+        and reusable_two_dvr_output(path, siblings) is None
+    )
+
+
 def _rm_dlna_enabled(path: Path, width: int = 0, height: int = 0) -> bool:
     """A [RM] live entry is offered when mosaic restoration is on, for both 2D
     and VR sources. VR (half-equirect / VR-marked) sources are restored through
@@ -1589,11 +1595,7 @@ def _video_items_from_index(
             continue
         if mode == "dlss5" and not _dlss5_dlna_enabled(path, width, height, child):
             continue
-        if mode == "two_dvr" and (
-            not _is_two_d_source(path, width, height)
-            or has_offline_two_dvr_output(path, siblings)
-            or width > 4096
-        ):
+        if mode == "two_dvr" and not _two_dvr_dlna_enabled(path, width, height, siblings):
             continue
         # live or seek, never both: a title that offers the same mode twice makes
         # the viewer guess which entry is the draggable one, and the two differ in
@@ -1621,6 +1623,9 @@ def _video_items_from_index(
                     "passthrough": True,
                     "passthrough_mode": mode,
                     "protocol_info": _seek_passthrough_protocol_info(),
+                    # The virtual file keeps the source timeline, so the same
+                    # sidecar subtitles line up with it.
+                    "subtitles": list(items[0]["subtitles"]),
                 }
             )
             continue
@@ -1741,11 +1746,7 @@ def _live_time_index_items(
     rel = _rel_key(path)
     quoted = quote(rel)
     duration, width, height, source_fps = _probe_live_directory_context(path, rel)
-    if mode == "two_dvr" and (
-        not _is_two_d_source(path, width, height)
-        or has_offline_two_dvr_output(path)
-        or width > 4096
-    ):
+    if mode == "two_dvr" and not _two_dvr_dlna_enabled(path, width, height):
         return []
     if mode == "face_beauty" and not _face_beauty_dlna_enabled(path, width, height):
         return None
@@ -1890,11 +1891,7 @@ def _live_chapter_items(
         width = 0
         height = 0
         source_fps = 0.0
-    if mode == "two_dvr" and (
-        not _is_two_d_source(path, width, height)
-        or has_offline_two_dvr_output(path)
-        or width > 4096
-    ):
+    if mode == "two_dvr" and not _two_dvr_dlna_enabled(path, width, height):
         return []
     if mode == "face_beauty" and not _face_beauty_dlna_enabled(path, width, height):
         return None
@@ -1956,6 +1953,7 @@ def _children_for_dir(directory: Path, client_profile: str | None = None) -> lis
         snapshot.key,
         snapshot.signature,
         PASSTHROUGH_OUTPUT_MODE,
+        "two_dvr" in _passthrough_modes() and subtitle_output_enabled(),
         int(PASSTHROUGH_LIVE_CHAPTER_MAX_ITEMS),
         int(PASSTHROUGH_LIVE_CHAPTER_MIN_INTERVAL_SEC),
         int(DLNA_IMAGE_ENABLED),

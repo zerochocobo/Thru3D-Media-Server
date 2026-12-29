@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import concurrent.futures
+import itertools
 import math
 import re
 import threading
@@ -17,15 +18,17 @@ from PIL import Image, ImageDraw, ImageFont
 
 import config
 from media_library import safe_resolve_path
+from pipeline.subtitle_projection import IPD_METERS, project_eye
+from utils.vr_naming import is_half_equirectangular_source, subtitle_geometry
 from utils.logger import get
 from utils.subtitles import subtitle_output_enabled
 
 log = get("subtitles")
 
-IPD_METERS = 0.063
+
 _TAG_RE = re.compile(r"\{[^}]*\}")
 _SRT_TIME_RE = re.compile(
-    r"(\d+):(\d{2}):(\d{2})[,.](\d+)\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d+)"
+    r"(\d{1,6}):(\d{2}):(\d{2})[,.](\d+)\s*-->\s*(\d{1,6}):(\d{2}):(\d{2})[,.](\d+)"
 )
 _PROJECT_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="subtitle-v360")
 
@@ -44,6 +47,14 @@ class SubtitleLine:
     primary_color: tuple[int, int, int] | None = None
     outline_color: tuple[int, int, int] | None = None
     font_size: int | None = None
+    play_res_y: int = 0
+
+
+def _canvas(width: int, height: int) -> Image.Image:
+    # Reject implausible cues before allocating a PIL image or a float remap.
+    if max(width, height) >= 32767 or width * height > 8_388_608:
+        raise ValueError("subtitle exceeds overlay size limit")
+    return Image.new("RGBA", (max(1, width), max(1, height)))
 
 
 def find_subtitle_for_video(video_path: Path) -> Path | None:
@@ -71,6 +82,8 @@ def find_subtitle_for_video(video_path: Path) -> Path | None:
 
 def _read_text(path: Path) -> str:
     data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
     for encoding in ("utf-8-sig", "utf-8", "gb18030", "cp932", "utf-16"):
         try:
             return data.decode(encoding)
@@ -184,7 +197,7 @@ def _parse_ass(path: Path) -> list[SubtitleCue]:
         if lower.startswith("playresy:"):
             try:
                 play_res_y = int(float(stripped.split(":", 1)[1].strip()))
-            except ValueError:
+            except (ValueError, OverflowError):
                 play_res_y = 0
             continue
         if lower == "[v4+ styles]":
@@ -212,7 +225,7 @@ def _parse_ass(path: Path) -> list[SubtitleCue]:
                 continue
             try:
                 font_size = int(round(float(parts[style_fontsize_index])))
-            except ValueError:
+            except (ValueError, OverflowError):
                 font_size = None
             style_info[parts[style_name_index].strip().lower()] = (
                 _parse_ass_color(parts[style_primary_index]),
@@ -242,18 +255,15 @@ def _parse_ass(path: Path) -> list[SubtitleCue]:
         try:
             style_name = parts[style_index].strip().lower()
             primary, outline, font_size = style_info.get(style_name, (None, None, None))
-            scaled_font_size = None
-            if font_size is not None and play_res_y > 0:
-                scaled_font_size = -max(1, font_size) * 1000000 - play_res_y
             cues.append(
                 SubtitleCue(
                     _ass_time_to_sec(parts[start_index]),
                     _ass_time_to_sec(parts[end_index]),
                     text,
-                    (SubtitleLine(text, primary, outline, scaled_font_size),),
+                    (SubtitleLine(text, primary, outline, font_size if play_res_y > 0 else None, play_res_y),),
                 )
             )
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
     return _merge_same_time_cues(cues)
 
@@ -281,38 +291,60 @@ def _merge_same_time_cues(cues: list[SubtitleCue]) -> list[SubtitleCue]:
 
 
 class SubtitleRenderer:
-    def __init__(self, path: Path, video_width: int, video_height: int, *,
+    @classmethod
+    def for_output(cls, path, width, height, *, mode, source_stem, settings=None):
+        """Resolve geometry once, on the final video raster, before alpha mask packing."""
+        if mode == "alpha":
+            stereo, panorama, lens, swap = True, True, 180., False
+        elif mode in {"two_dvr", "alpha_flat"}:
+            stereo, panorama, lens, swap = True, False, 0., False
+        else:
+            stereo, panorama, lens, swap = subtitle_geometry(source_stem, width, height)
+        return cls(path, width, height, stereo=stereo, settings=settings,
+                   blocking=True, panorama=panorama, fisheye_fov=lens,
+                   packed_flat=mode == "alpha_flat", swap_eyes=swap)
+
+    def __init__(self, path: Path | None, video_width: int, video_height: int, *,
                  stereo: bool | None = None, settings: dict | None = None,
-                 blocking: bool = False):
-        # Seek layouts pin settings so a background run cannot mix UI values.
-        self.config = config if settings is None else SimpleNamespace(**(vars(config) | settings))
+                 blocking: bool = False, panorama: bool | None = None, fisheye_fov=0.,
+                 packed_flat=False, swap_eyes=False):
+        self.config = SimpleNamespace(**(vars(config) | (settings or {})))
         self.blocking = blocking
         self.path = path
         self.video_width = int(video_width)
         self.video_height = int(video_height)
         mode = str(self.config.SUBTITLE_MODE or "auto").lower()
-        self.stereo = mode in {"dual", "left", "right"} or (
-            mode == "auto" and (self.video_width >= 3000 if stereo is None else stereo))
+        if stereo is None:
+            stereo = is_half_equirectangular_source(video_width, video_height)
+        self.stereo = mode in {"dual", "left", "right"} or (mode == "auto" and stereo)
+        self.mode = ("dual" if self.stereo else "mono") if mode == "auto" else mode
         self.eye_width = self.video_width // 2 if self.stereo else self.video_width
         self.eye_height = self.video_height
-        suffix = path.suffix.lower()
-        self.cues = _parse_ass(path) if suffix == ".ass" else _parse_srt(path)
+        self.fisheye_fov = fisheye_fov
+        self.packed_flat = packed_flat
+        self.swap_eyes = self.stereo and swap_eyes
+        self.project = self.stereo and self.config.SUBTITLE_V360 and (stereo if panorama is None else panorama)
+        self._last_overlay = None
+        self._positions = []
+        self.cues = [] if path is None else (
+            _parse_ass(path) if path.suffix.lower() in (".ass", ".ssa") else _parse_srt(path))
         self.starts = [cue.start for cue in self.cues]
-        self._cache: dict[tuple, tuple[np.ndarray, int, int]] = {}
+        self._max_ends = list(itertools.accumulate((cue.end for cue in self.cues), max))
+        self._cache: dict[tuple, tuple[np.ndarray, int, int] | None] = {}
         self._pending: dict[tuple, concurrent.futures.Future] = {}
         self._lock = threading.Lock()
         self._font = self._load_font()
         self._font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {
             int(getattr(self._font, "size", 24)): self._font
         }
-        log.info("subtitle loaded: %s cues=%d mode=%s direction=%s", path.name, len(self.cues), self.config.SUBTITLE_MODE, self.config.SUBTITLE_DIRECTION)
+        log.info("subtitle loaded: %s cues=%d mode=%s direction=%s", path.name if path else "preview", len(self.cues), self.config.SUBTITLE_MODE, self.config.SUBTITLE_DIRECTION)
 
     @property
     def enabled(self) -> bool:
         return bool(self.cues)
 
     def _load_font(self):
-        size = max(16, int(round(self.eye_height * float(self.config.SUBTITLE_FONT_SCALE))))
+        size = max(16, round(min(512., self.eye_height * float(self.config.SUBTITLE_FONT_SCALE))))
         candidates = []
         if self.config.SUBTITLE_FONT:
             candidates.append(self.config.SUBTITLE_FONT)
@@ -330,17 +362,14 @@ class SubtitleRenderer:
                 continue
         return ImageFont.load_default()
 
-    def _font_for_line(self, line: SubtitleLine):
+    def _font_for_line(self, line: SubtitleLine, scale: float = 1.):
         size = int(getattr(self._font, "size", 24))
         if line.font_size is not None:
-            if line.font_size < -1000000:
-                encoded = -int(line.font_size)
-                ass_size = encoded // 1000000
-                play_res_y = encoded % 1000000
-                if play_res_y > 0:
-                    size = max(1, int(round(ass_size * self.eye_height / play_res_y)))
-            else:
-                size = max(1, int(line.font_size))
+            size = line.font_size
+            if line.play_res_y > 0:
+                size = round(self.eye_height * min(1., size / line.play_res_y))
+            size = min(max(1, size), 512, max(16, self.eye_height // 4))
+        size = max(1, round(size * scale))
         cached = self._font_cache.get(size)
         if cached is not None:
             return cached
@@ -361,19 +390,22 @@ class SubtitleRenderer:
                 return font
             except OSError:
                 continue
-        self._font_cache[size] = self._font
-        return self._font
+        self._font_cache[size] = ImageFont.load_default(size=size)
+        return self._font_cache[size]
 
     def cue_at(self, seconds: float) -> SubtitleCue | None:
         if not self.cues:
             return None
-        idx = bisect.bisect_right(self.starts, seconds) - 1
-        if idx < 0:
+        stop = bisect.bisect_right(self.starts, seconds)
+        first = bisect.bisect_right(self._max_ends, seconds, 0, stop)
+        if first == stop:
             return None
-        cue = self.cues[idx]
-        if cue.start <= seconds < cue.end:
-            return cue
-        return None
+        if stop == first + 1:
+            return self.cues[first]
+        active = [cue for cue in self.cues[first:stop] if seconds < cue.end]
+        lines = tuple(line for cue in active for line in (cue.lines or (SubtitleLine(cue.text),)))
+        return SubtitleCue(active[-1].start, min(cue.end for cue in active),
+                           "\n".join(line.text for line in lines), lines)
 
     def text_at(self, seconds: float) -> str:
         cue = self.cue_at(seconds)
@@ -387,9 +419,8 @@ class SubtitleRenderer:
         key = self._overlay_key(cue)
         cached_overlay: tuple[np.ndarray, int, int] | None = None
         with self._lock:
-            cached = self._cache.get(key)
-            if cached is not None:
-                cached_overlay = cached
+            if key in self._cache:
+                cached_overlay = self._cache[key]
                 future = None
             else:
                 future = self._pending.get(key)
@@ -398,39 +429,22 @@ class SubtitleRenderer:
                     self._pending[key] = future
                 if not self.blocking and not future.done():
                     return None
-        if cached_overlay is not None:
+        if future is None:
             self._prewarm_around(seconds)
             return cached_overlay
         try:
             overlay = future.result()
         except Exception as e:
+            with self._lock:
+                self._pending.pop(key, None)
             log.warning("subtitle render failed: %s", e)
             return None
         self._prewarm_around(seconds)
         return overlay
 
     def _overlay_key(self, cue: SubtitleCue) -> tuple:
-        line_key = tuple(
-            (
-                line.text,
-                line.primary_color,
-                line.outline_color,
-                line.font_size,
-            )
-            for line in (cue.lines or (SubtitleLine(cue.text),))
-        )
-        return (
-            cue.text,
-            line_key,
-            self.eye_width,
-            self.eye_height,
-            self.config.SUBTITLE_DIRECTION,
-            str(_subtitle_color(self.config)),
-            str(self.config.SUBTITLE_V360),
-            f"{self.config.SUBTITLE_FOV:.3f}",
-            f"{self.config.SUBTITLE_YAW:.3f}",
-            f"{self.config.SUBTITLE_PITCH:.3f}",
-        )
+        # Each renderer owns its immutable settings and cache.
+        return cue.lines or (SubtitleLine(cue.text),)
 
     def _prewarm_around(self, seconds: float) -> None:
         idx = max(0, bisect.bisect_left(self.starts, seconds))
@@ -444,78 +458,110 @@ class SubtitleRenderer:
             future = _PROJECT_EXECUTOR.submit(self._render_and_store, key)
             self._pending[key] = future
 
-    def _render_and_store(self, key: tuple) -> tuple[np.ndarray, int, int]:
+    def _render_and_store(self, key: tuple) -> tuple[np.ndarray, int, int] | None:
         started = time.perf_counter()
-        lines = tuple(
-            SubtitleLine(line_text, primary, outline, font_size)
-            for line_text, primary, outline, font_size in key[1]
-        )
-        overlay = self._render_text_overlay(lines)
+        try:
+            overlay = self._render_text_overlay(key)
+        except (ValueError, OverflowError, OSError, MemoryError) as exc:
+            log.warning("Skipping unreadable subtitle cue: %s", exc)
+            overlay = None
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         with self._lock:
+            if len(self._cache) >= 8:
+                self._cache.pop(next(iter(self._cache)))
             self._cache[key] = overlay
             self._pending.pop(key, None)
         if elapsed_ms >= 100.0:
-            log.info("subtitle overlay rendered: text_len=%d elapsed=%.1fms cache=%d pending=%d", len(key[0]), elapsed_ms, len(self._cache), len(self._pending))
+            log.info("subtitle overlay rendered: text_len=%d elapsed=%.1fms cache=%d pending=%d", sum(len(line.text) for line in key), elapsed_ms, len(self._cache), len(self._pending))
         return overlay
 
     def _render_text_overlay(self, styled_lines: tuple[SubtitleLine, ...]) -> tuple[np.ndarray, int, int]:
+        if len(styled_lines) > 128 or sum(len(line.text) for line in styled_lines) > 4096:
+            raise ValueError("subtitle cue too large")
         direction = self.config.SUBTITLE_DIRECTION
-        max_width = max(64, int(self.eye_width * 0.86))
-        margin = max(4, int(round(self.eye_height * float(self.config.SUBTITLE_MARGIN_V_SCALE))))
-        stroke = max(0, int(round(getattr(self._font, "size", 24) * float(self.config.SUBTITLE_OUTLINE_SCALE))))
-        if direction.startswith("vertical"):
+        vertical = direction.startswith("vertical")
+        inset_x = inset_y = 0
+        if self.packed_flat:
+            # All six mask blocks lie in corners. Keep horizontal lines in
+            # the middle rows, vertical text in the middle columns.
+            from pipeline.alpha_packer import PACK_SCALE
+
+            if vertical:
+                inset_x = math.ceil(self.eye_width * PACK_SCALE / 2) + 1
+            else:
+                inset_y = math.ceil(self.eye_height * PACK_SCALE / 2) + 1
+        if self.mode == "dual" and not self.project:
+            inset_x += (abs(self.parallax_px()) + 1) // 2
+        safe_w = max(1, self.eye_width - inset_x * 2)
+        safe_h = max(1, self.eye_height - inset_y * 2)
+        margin = max(0, round(self.eye_height * min(1., float(self.config.SUBTITLE_MARGIN_V_SCALE))))
+        stroke = max(0, round(getattr(self._font, "size", 24) * min(.5, float(self.config.SUBTITLE_OUTLINE_SCALE))))
+        if vertical:
             image = self._render_vertical_image(styled_lines, stroke)
+            image.thumbnail((safe_w, safe_h), Image.Resampling.LANCZOS)
         else:
-            image = self._render_horizontal_image(styled_lines, max_width, stroke)
-        if direction.startswith("vertical"):
-            top = max(0, (self.eye_height - image.height) // 2)
-            if direction.endswith("left"):
-                left = margin
-            elif direction.endswith("right"):
-                left = max(0, self.eye_width - image.width - margin)
-            else:
-                left = max(0, (self.eye_width - image.width) // 2)
-        else:
-            if direction.endswith("top"):
-                top = margin
-            elif direction.endswith("middle"):
-                top = max(0, (self.eye_height - image.height) // 2)
-            else:
-                top = max(0, self.eye_height - image.height - margin)
-            left = max(0, (self.eye_width - image.width) // 2)
-        if self.config.SUBTITLE_V360:
-            return self._project_flat_to_eye(image, left, top)
+            image = self._render_horizontal_image(styled_lines, safe_w, safe_h, stroke)
+        left = (self.eye_width - image.width) // 2
+        top = (self.eye_height - image.height) // 2
+        if vertical and not direction.endswith("middle"):
+            edge = min(left, max(inset_x, margin))
+            left = edge if direction.endswith("left") else self.eye_width - image.width - edge
+        if not vertical and not direction.endswith("middle"):
+            edge = min(top, max(inset_y, margin))
+            top = edge if direction.endswith("top") else self.eye_height - image.height - edge
         return np.asarray(image, dtype=np.uint8), left, top
 
-    def _render_horizontal_image(self, styled_lines: tuple[SubtitleLine, ...], max_width: int, stroke: int) -> Image.Image:
-        draw_lines = self._layout_horizontal_lines(styled_lines, max_width)
-        dummy = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(dummy)
-        boxes = [draw.textbbox((0, 0), line.text, font=self._font_for_line(line), stroke_width=stroke) for line in draw_lines]
-        width = min(max_width, max((box[2] - box[0] for box in boxes), default=1) + stroke * 2)
-        line_heights = [box[3] - box[1] for box in boxes] or [1]
-        line_gap = max(2, int(round(getattr(self._font, "size", 24) * 0.18)))
-        height = sum(line_heights) + line_gap * max(0, len(draw_lines) - 1) + stroke * 2
-        image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
+    def _render_horizontal_image(self, styled_lines: tuple[SubtitleLine, ...], safe_w: int,
+                                 safe_h: int, outline: int) -> Image.Image:
+        # As in the player's projected_subtitles.gd, keep a fixed text area.
+        # Draw the outline into the surrounding margin. Only refit overflowing
+        # cues, using integer glyph sizes before either eye samples the patch.
+        draw = ImageDraw.Draw(Image.new("L", (1, 1)))
+        base = getattr(self._font, "size", 24)
+        largest = max([base] + [self._font_for_line(line).size for line in styled_lines if line.font_size])
+        pixels = largest
+        while True:
+            scale = pixels / largest
+            stroke = round(outline * scale)
+            wrap = max(1, min(int(self.eye_width * .86), safe_w - 2 * stroke))
+            rows = []
+            for line in styled_lines:
+                font = self._font_for_line(line, scale)
+                for text in self._wrap_text(line.text, wrap, font):
+                    box = draw.textbbox((0, 0), text, font=font, stroke_width=stroke)
+                    rows.append((line, text, font, box))
+            width = max((box[2] - box[0] for _, _, _, box in rows), default=1)
+            ink_height = sum(box[3] - box[1] for _, _, _, box in rows)
+            gaps = max(0, len(rows) - 1)
+            line_gap = max(2, round(base * scale * .18))
+            if pixels == 1 and gaps:
+                line_gap = min(line_gap, max(0, (safe_h - ink_height) // gaps))
+            height = ink_height + gaps * line_gap + 2 * stroke
+            if width <= safe_w and height <= safe_h:
+                break
+            if pixels == 1:
+                raise ValueError("subtitle cannot fit at minimum font size")
+            ratio = min(safe_w / max(1, width), math.sqrt(safe_h / max(1, height)))
+            pixels = max(1, min(pixels - 1, math.floor(pixels * ratio)))
+        width = min(safe_w, width + 2 * stroke)
+        image = _canvas(width, height)
         draw = ImageDraw.Draw(image)
         alpha = int(round(255 * float(self.config.SUBTITLE_ALPHA)))
         y = stroke
-        for line, box, line_h in zip(draw_lines, boxes, line_heights):
+        for line, text, font, box in rows:
             line_w = box[2] - box[0]
             x = max(0, (width - line_w) // 2)
             fill_rgb = line.primary_color or _subtitle_color(self.config)
             outline_rgb = line.outline_color or self.config.SUBTITLE_OUTLINE_COLOR
-            font = self._font_for_line(line)
             draw.text(
-                (x, y),
-                line.text,
+                (x - box[0], y - box[1]),
+                text,
                 font=font,
                 fill=(*fill_rgb, alpha),
                 stroke_width=stroke,
                 stroke_fill=(*outline_rgb, alpha),
             )
-            y += line_h + line_gap
+            y += box[3] - box[1] + line_gap
         return image
 
     def _render_vertical_image(self, styled_lines: tuple[SubtitleLine, ...], stroke: int) -> Image.Image:
@@ -543,7 +589,7 @@ class SubtitleRenderer:
             (item[3] * len(item[1]) + stroke * 2 for item in measured),
             default=font_size,
         )
-        image = Image.new("RGBA", (max(1, width), max(1, height)), (0, 0, 0, 0))
+        image = _canvas(width, height)
         draw = ImageDraw.Draw(image)
         alpha = int(round(255 * float(self.config.SUBTITLE_ALPHA)))
         x = 0
@@ -570,78 +616,47 @@ class SubtitleRenderer:
             x += col_width + col_gap
         return image
 
-    def _project_flat_to_eye(self, image: Image.Image, left: int, top: int) -> tuple[np.ndarray, int, int]:
-        src = np.asarray(image, dtype=np.uint8)
-        alpha = src[:, :, 3]
-        local_ys, local_xs = np.nonzero(alpha)
-        if len(local_xs) == 0 or len(local_ys) == 0:
-            return src[:1, :1, :], 0, 0
+    def positioned_overlays(self, overlay):
+        """Return clipped, final-raster RGBA tiles, independently sampled per eye."""
+        if overlay is None:
+            return []
+        if overlay is self._last_overlay:
+            return self._positions
+        try:
+            tiles = self._position_tiles(overlay)
+        except (ValueError, OverflowError, MemoryError) as exc:
+            log.warning("Skipping invalid subtitle projection: %s", exc)
+            tiles = []
+        self._last_overlay, self._positions = overlay, tiles
+        return tiles
 
-        src_rgba = src[local_ys, local_xs, :]
-        flat_x = local_xs.astype(np.float32) + float(left) + 0.5
-        flat_y = local_ys.astype(np.float32) + float(top) + 0.5
-        cx = self.eye_width * 0.5
-        cy = self.eye_height * 0.5
-        fov = math.radians(max(1.0, min(179.0, float(self.config.SUBTITLE_FOV))))
-        focal = (self.eye_width * 0.5) / math.tan(fov * 0.5)
-
-        x = (flat_x - cx) / focal
-        y = -(flat_y - cy) / focal
-        z = np.ones_like(x)
-
-        yaw = math.radians(-float(self.config.SUBTITLE_YAW))
-        pitch = math.radians(-float(self.config.SUBTITLE_PITCH))
-        cyaw = math.cos(yaw)
-        syaw = math.sin(yaw)
-        cpitch = math.cos(pitch)
-        spitch = math.sin(pitch)
-
-        x_yaw = cyaw * x + syaw * z
-        z_yaw = -syaw * x + cyaw * z
-        y_pitch = cpitch * y - spitch * z_yaw
-        z_pitch = spitch * y + cpitch * z_yaw
-
-        norm = np.sqrt(x_yaw * x_yaw + y_pitch * y_pitch + z_pitch * z_pitch)
-        lon = np.arctan2(x_yaw, z_pitch)
-        lat = np.arcsin(np.clip(y_pitch / np.maximum(norm, 1.0e-6), -1.0, 1.0))
-        out_x = np.rint((lon / math.pi + 0.5) * self.eye_width - 0.5).astype(np.int32)
-        out_y = np.rint((0.5 - lat / math.pi) * self.eye_height - 0.5).astype(np.int32)
-        valid = (out_x >= 0) & (out_x < self.eye_width) & (out_y >= 0) & (out_y < self.eye_height)
-        if not np.any(valid):
-            return src[:1, :1, :], 0, 0
-
-        out_x = out_x[valid]
-        out_y = out_y[valid]
-        src_rgba = src_rgba[valid]
-
-        x0 = max(0, int(out_x.min()) - 1)
-        x1 = min(self.eye_width, int(out_x.max()) + 2)
-        y0 = max(0, int(out_y.min()) - 1)
-        y1 = min(self.eye_height, int(out_y.max()) + 2)
-        arr = np.zeros((y1 - y0, x1 - x0, 4), dtype=np.uint8)
-        rel_x = out_x - x0
-        rel_y = out_y - y0
-        for dy in (0, 1):
-            yy = rel_y + dy
-            y_valid = yy < arr.shape[0]
-            if not np.any(y_valid):
-                continue
-            for dx in (0, 1):
-                xx = rel_x + dx
-                mask = y_valid & (xx < arr.shape[1])
-                if not np.any(mask):
+    def _position_tiles(self, overlay):
+        tiles = []
+        width, height = self.eye_width, self.eye_height
+        indices = (0, 1) if self.mode == "dual" else (int(self.mode == "right"),)
+        for eye in indices:
+            tile = overlay
+            if self.project:
+                tile = project_eye(overlay, (width, height),
+                                   eye_x=(eye - .5)*IPD_METERS if self.mode == "dual" else 0.,
+                                   distance=self.config.SUBTITLE_DISTANCE_M,
+                                   fov=self.config.SUBTITLE_FOV, yaw=self.config.SUBTITLE_YAW,
+                                   pitch=self.config.SUBTITLE_PITCH, fisheye_fov=self.fisheye_fov)
+                if tile is None:
                     continue
-                arr[yy[mask], xx[mask], :] = src_rgba[mask]
+            rgba, x, y = tile
+            if self.mode == "dual" and not self.project:
+                shift = self.parallax_px()
+                x += shift // 2 if eye else -(shift - shift // 2)
+            x0, y0 = max(0, x), max(0, y)
+            x1, y1 = min(width, x + rgba.shape[1]), min(height, y + rgba.shape[0])
+            if x1 > x0 and y1 > y0:
+                pixels = np.ascontiguousarray(rgba[y0-y:y1-y, x0-x:x1-x])
+                slot = 1 - eye if self.swap_eyes else eye
+                tiles.append((pixels, slot*width + x0, y0))
+        return tiles
 
-        alpha = arr[:, :, 3]
-        ys, xs = np.nonzero(alpha)
-        if len(xs) == 0 or len(ys) == 0:
-            return arr[:1, :1, :], 0, 0
-        crop_x0, crop_x1 = int(xs.min()), int(xs.max()) + 1
-        crop_y0, crop_y1 = int(ys.min()), int(ys.max()) + 1
-        return np.ascontiguousarray(arr[crop_y0:crop_y1, crop_x0:crop_x1, :]), x0 + crop_x0, y0 + crop_y0
-
-    def _wrap_text(self, text: str, max_width: int) -> list[str]:
+    def _wrap_text(self, text: str, max_width: int, font) -> list[str]:
         dummy = Image.new("RGBA", (8, 8), (0, 0, 0, 0))
         draw = ImageDraw.Draw(dummy)
         out: list[str] = []
@@ -650,7 +665,7 @@ class SubtitleRenderer:
             line = ""
             for char in chars:
                 candidate = line + char
-                box = draw.textbbox((0, 0), candidate, font=self._font)
+                box = draw.textbbox((0, 0), candidate, font=font)
                 if line and box[2] - box[0] > max_width:
                     out.append(line)
                     line = char
@@ -659,13 +674,6 @@ class SubtitleRenderer:
             if line:
                 out.append(line)
         return out or [text]
-
-    def _layout_horizontal_lines(self, styled_lines: tuple[SubtitleLine, ...], max_width: int) -> list[SubtitleLine]:
-        out: list[SubtitleLine] = []
-        for source in styled_lines or (SubtitleLine(""),):
-            for wrapped in self._wrap_text(source.text, max_width):
-                out.append(SubtitleLine(wrapped, source.primary_color, source.outline_color, source.font_size))
-        return [line for line in out if line.text] or [SubtitleLine("")]
 
     def parallax_px(self) -> int:
         distance_m = max(0.1, float(self.config.SUBTITLE_DISTANCE_M))

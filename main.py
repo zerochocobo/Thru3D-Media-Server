@@ -16,6 +16,7 @@ import sys
 import time
 
 import config
+from utils.realtime_matte import self_trained_size
 from media_library import safe_resolve_path
 from utils.trt_manifest import (
     TRT_PROVIDER_CHAIN,
@@ -151,12 +152,16 @@ def _apply_debug_arg(args: argparse.Namespace) -> None:
 
 
 def _force_line_buffered_stdio() -> None:
+    # PyInstaller's isolated interpreter ignores PYTHONIOENCODING. The UI
+    # and nested offline workers consume redirected output as UTF-8.
+    utf8 = os.environ.get("PYTHONIOENCODING", "").split(":")[0].lower() == "utf-8"
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
         try:
-            reconfigure(line_buffering=True, write_through=True)
+            options = {"encoding": "utf-8", "errors": "replace"} if utf8 else {}
+            reconfigure(line_buffering=True, write_through=True, **options)
         except Exception:
             pass
 
@@ -165,6 +170,11 @@ def _validate_tensorrt_provider(log) -> bool:
     providers = [p.strip() for p in config.ONNX_PROVIDERS if p.strip()]
     if "TensorrtExecutionProvider" not in providers:
         return False
+    if self_trained_size(config.MODEL_PATH.name) is not None:
+        # ORT builds the selected graph directly. The RVM manifest would replace it.
+        config.ONNX_PROVIDERS = TRT_PROVIDER_CHAIN.split(",")
+        log.info("TensorRT on-demand engine for %s", config.MODEL_PATH.name)
+        return True
     try:
         actual_fp = collect_fingerprint()
         manifest = load_manifest()
@@ -272,16 +282,17 @@ def _warmup_da3_trt_if_needed(log, *, step_total: int, provider_kind: str) -> No
     try:
         import onnxruntime as ort
     except Exception as exc:
-        log.warning("DA3 TensorRT startup warmup skipped: onnxruntime unavailable: %s", exc)
+        log.warning("video depth TensorRT startup warmup skipped: onnxruntime unavailable: %s", exc)
         return
     if "TensorrtExecutionProvider" not in set(ort.get_available_providers()):
-        log.warning("DA3 TensorRT startup warmup skipped: TensorRT EP unavailable")
+        log.warning("video depth TensorRT startup warmup skipped: TensorRT EP unavailable")
         return
-    from offline.da3_depth import default_model_path, normalize_model, trt_engine_cached, warmup_depth_engine
+    from offline.da3_depth import require_trt_engine, trt_engine_cached
+    from offline.player_depth import model_path, session_for
 
-    variant = normalize_model(config.TWO_DVR_MODEL)
+    variant = config.TWO_DVR_MODEL
     cache_present = trt_engine_cached(variant)
-    message = "warming DA3 realtime engine" if cache_present else "building DA3 TensorRT cache"
+    message = "warming video depth realtime engine" if cache_present else "building video depth TensorRT cache"
     set_startup_phase(
         "warming",
         message,
@@ -304,14 +315,14 @@ def _warmup_da3_trt_if_needed(log, *, step_total: int, provider_kind: str) -> No
         ceiling_progress=0.93,
     )
     try:
-        path = default_model_path(variant)
+        path = model_path(variant)
         if not path.is_file():
-            log.warning("DA3 TensorRT startup warmup skipped missing %s model: %s", variant, path)
+            log.warning("video depth TensorRT startup warmup skipped missing %s model: %s", variant, path)
             return
         t0 = time.perf_counter()
         set_startup_phase(
             "warming",
-            f"warming DA3 {variant} realtime engine",
+            f"warming video depth {variant} realtime engine",
             step="da3_trt_warmup",
             step_index=max(0, step_total - 1),
             step_total=step_total,
@@ -324,22 +335,18 @@ def _warmup_da3_trt_if_needed(log, *, step_total: int, provider_kind: str) -> No
             monotonic_progress=True,
         )
         log.info(
-            "DA3 TensorRT startup warmup begin: variant=%s model=%s cache_present=%s",
+            "video depth TensorRT startup warmup begin: variant=%s model=%s cache_present=%s",
             variant,
             path,
             cache_present,
         )
-        engine = warmup_depth_engine(
-            variant=variant,
-            provider="trt",
-            log=lambda msg: log.info("%s", msg),
-        )
+        engine = session_for("trt", variant)
+        require_trt_engine(variant, engine.providers)
         log.info(
-            "DA3 TensorRT startup warmup ready: variant=%s provider=%s elapsed=%.1fs cached=%s retained=True",
+            "video depth TensorRT startup warmup ready: variant=%s provider=%s elapsed=%.1fs cached=True retained=True",
             variant,
-            engine.providers[0] if engine.providers else "unknown",
+            engine.providers[0],
             time.perf_counter() - t0,
-            trt_engine_cached(variant),
         )
     finally:
         stop_heartbeat()
@@ -351,7 +358,7 @@ def _warmup_da3_trt_nonfatal(log, *, step_total: int, provider_kind: str) -> Non
     except Exception as e:
         set_startup_phase(
             "warmed",
-            "DA3 realtime warmup failed; continuing without preloaded 2D->3D engine",
+            "video depth TensorRT warmup failed, continuing startup",
             step="da3_trt_warning",
             step_index=max(0, step_total - 1),
             step_total=step_total,
@@ -361,7 +368,7 @@ def _warmup_da3_trt_nonfatal(log, *, step_total: int, provider_kind: str) -> Non
             monotonic_progress=True,
         )
         log.warning(
-            "DA3 TensorRT startup warmup failed; continuing without prewarmed 2D->3D engine: %s",
+            "video depth TensorRT startup warmup failed, continuing startup: %s",
             e,
             exc_info=True,
         )
@@ -492,8 +499,13 @@ def main(argv: list[str] | None = None) -> int:
         return offline_main(argv[1:])
     if argv and argv[0] == "two_dvr":
         _force_line_buffered_stdio()
+        started = time.perf_counter()
+        if os.environ.get("PT_2DVR_TIMING") == "1":
+            print("[2dvr-timing] entry", flush=True)
         from offline.two_dvr import main as two_dvr_main
+        from offline.player_depth import trace_stage
 
+        trace_stage("conversion-import", started)
         return two_dvr_main(argv[1:])
     if argv and argv[0] == "rm_offline":
         _force_line_buffered_stdio()
@@ -539,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = _parse_args(argv)
     _apply_debug_arg(args)
+    config.configure_realtime_matte()
     apply_runtime_dll_paths()
     cache_env = configure_gpu_runtime_cache()
     # Before anything in this process touches CUDA. The DLSS5 NR engine reaches
@@ -601,7 +614,7 @@ def main(argv: list[str] | None = None) -> int:
         stop_startup_status_server()
         return 1
     requested_trt = "TensorrtExecutionProvider" in {p.strip() for p in config.ONNX_PROVIDERS if p.strip()}
-    if config.GPU_REPAIR_REBUILD_TRT and requested_trt:
+    if config.GPU_REPAIR_REBUILD_TRT and requested_trt and self_trained_size(config.MODEL_PATH.name) is None:
         _rebuild_realtime_trt_cache_isolated(log)
     if requested_trt:
         set_startup_phase("starting", "validating TensorRT cache", step="trt_validate")

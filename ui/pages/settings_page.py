@@ -29,6 +29,7 @@ from ui.settings import (
     quality_speed_value,
 )
 from ui.widgets.trt_cache_dialog import TensorRTConfigDialog
+from utils.realtime_matte import selected_matte
 from utils.trt_manifest import cache_artifact_status as cache_status, manifest_path
 
 ROW_HEIGHT = 34
@@ -181,6 +182,12 @@ class SettingsPage(QWidget):
 
         # Performance group.
         self.performance_group = SettingsGroup()
+        self.realtime_matte_label = QLabel()
+        self.realtime_matte = QComboBox()
+        self.realtime_matte.addItem("", "rvm")
+        self.realtime_matte.addItem("", "lite512")
+        self.realtime_matte.setFixedWidth(180)
+        self._sync_matte()
         self.performance_quality_label = QLabel()
         self.performance_quality = QComboBox()
         for value in ("ultrafast", "medium"):
@@ -219,6 +226,9 @@ class SettingsPage(QWidget):
         self.trt_cache_watcher.directoryChanged.connect(lambda _path: self._update_trt_state())
         self.trt_cache_watcher.fileChanged.connect(lambda _path: self._update_trt_state())
 
+        self.player_support_button = QPushButton()
+        self.player_support_button.clicked.connect(self._show_player_support)
+        self.general_group.add_row(QLabel(), self.player_support_button, None)
         self.performance_group.add_row(self.performance_quality_label, self.performance_quality, None)
         self.performance_group.add_row(self.performance_fps_label, self.performance_fps, None, self.performance_fps_help)
         self.performance_group.add_row(self.performance_output_size_label, self.performance_output_size, None)
@@ -285,6 +295,7 @@ class SettingsPage(QWidget):
         self.http_port.editingFinished.connect(self._save_dlna)
         self.dlna_save_button.clicked.connect(self._save_dlna)
         self.playback_mode.currentIndexChanged.connect(self._save_playback_mode)
+        self.realtime_matte.currentIndexChanged.connect(self._save_matte)
         self.performance_quality.currentIndexChanged.connect(self._save)
         self.performance_fps.currentIndexChanged.connect(self._save)
         self.performance_output_size.currentIndexChanged.connect(self._save)
@@ -308,6 +319,17 @@ class SettingsPage(QWidget):
         self.playback_mode.blockSignals(True)
         self.playback_mode.setCurrentIndex(self.playback_mode.findData("live" if mode == "live" else "virtual"))
         self.playback_mode.blockSignals(False)
+
+    def _sync_matte(self) -> None:
+        tier = selected_matte(self.settings.data.get("realtime_matte"))
+        blocked = self.realtime_matte.blockSignals(True)
+        self.realtime_matte.setCurrentIndex(self.realtime_matte.findData(tier))
+        self.realtime_matte.blockSignals(blocked)
+
+    def _save_matte(self) -> None:
+        self.settings.data["realtime_matte"] = self.realtime_matte.currentData()
+        self.settings.save()
+        self._update_trt_state()
 
     def _save(self) -> None:
         self.settings.data["quality_speed"] = self.performance_quality.currentData()
@@ -358,6 +380,8 @@ class SettingsPage(QWidget):
 
     def sync_from_settings(self) -> None:
         self._sync_playback_mode()
+        self._sync_matte()
+        self._update_trt_state()
         value = quality_speed_value(self.settings.data.get("quality_speed"))
         idx = self.performance_quality.findData(value)
         if idx >= 0 and self.performance_quality.currentIndex() != idx:
@@ -367,6 +391,11 @@ class SettingsPage(QWidget):
         self.update_video_dirs_summary()
 
     # ---- dialogs ----
+
+    def _show_player_support(self) -> None:
+        from ui.dialogs.feature_dialogs import PlayerSupportDialog
+
+        PlayerSupportDialog(self.i18n, self).exec()
 
     def _show_playback_help(self) -> None:
         keys = (
@@ -418,8 +447,11 @@ class SettingsPage(QWidget):
 
     def _update_trt_state(self) -> None:
         self._refresh_trt_watcher()
-        status = self._trt_status()
-        ready = status == "ready"
+        standard = self.realtime_matte.currentData() == "rvm"
+        self.trt_configure_button.setVisible(standard)
+        self.trt_configure_button.setEnabled(standard)
+        status = self._trt_status() if standard else None
+        ready = not standard or status == "ready"
         self.trt_enabled.blockSignals(True)
         self.trt_enabled.setEnabled(ready)
         if not ready:
@@ -429,7 +461,7 @@ class SettingsPage(QWidget):
                 str(self.settings.data.get("inference_backend") or "cuda").lower() == "tensorrt"
             )
         self.trt_enabled.blockSignals(False)
-        status_text = self.i18n.t("trt.status_" + status)
+        status_text = self.i18n.t("trt.status_" + status) if standard else self.i18n.t("trt.on_demand")
         if self._runtime_provider_kind:
             runtime_key = {
                 "trt": "trt.runtime_trt",
@@ -438,7 +470,7 @@ class SettingsPage(QWidget):
             }.get(self._runtime_provider_kind, "trt.runtime_cpu")
             status_text = f"{status_text} · {self.i18n.t(runtime_key)}"
         self.trt_status_label.setText(status_text)
-        self.trt_enabled.setToolTip("" if ready else self.i18n.t("trt.build_first_tooltip"))
+        self.trt_enabled.setToolTip("" if ready or not standard else self.i18n.t("trt.build_first_tooltip"))
 
     def set_runtime_provider_kind(self, provider_kind: str) -> None:
         value = str(provider_kind or "").strip().lower()
@@ -473,6 +505,10 @@ class SettingsPage(QWidget):
         self.playback_mode_help.setToolTip(self.i18n.t("playback.title"))
         self.playback_mode_note.setText(self.i18n.t("playback.apply_note"))
         self.performance_group.title_label.setText(self.i18n.t("group.performance_config_short"))
+        self.player_support_button.setText(self.i18n.t("player_support.window_title"))
+        self.realtime_matte_label.setText(self.i18n.t("performance.realtime_matte"))
+        self.realtime_matte.setItemText(0, self.i18n.t("performance.rvm_standard"))
+        self.realtime_matte.setItemText(1, self.i18n.t("performance.lite512"))
         self.performance_quality_label.setText(self.i18n.t("performance.quality_speed"))
         self.performance_fps_label.setText(self.i18n.t("performance.output_fps"))
         self.performance_fps_help.setToolTip(self.i18n.t("performance.output_fps_help"))

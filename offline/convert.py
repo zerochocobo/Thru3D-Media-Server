@@ -28,16 +28,21 @@ from utils.offline_outputs import (
 )
 from utils.gpu_requirements import detect_nvidia_gpu_requirement, unsupported_gpu_message
 from utils.rtx_vsr import effective_offline_target_height, resolve_target_height
+from utils.realtime_matte import SELF_TRAINED
+from utils.runtime_dll_paths import apply_runtime_dll_paths
 from utils.subprocess_hidden import hidden_subprocess_kwargs, run_hidden_streaming
 from utils.trt_manifest import TRT_MODEL_MATANYONE2, TRT_MODEL_RVM, TRT_PROVIDER_CHAIN, cache_dir_for_model, cache_status
-from utils.video_metadata import probe_video_metadata, select_backend
+from utils.video_metadata import VideoProbeError, VideoProbeMetadata, probe_video_metadata, select_backend
 from utils.vr_naming import dlss5_output_stem, offline_passthrough_stem, superres_output_stem
 
 ROOT = config.ROOT
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".m4v"}
 _WARMUP_NOTICE_PRINTED = False
 
+T768_FILE, T768_SIZE = SELF_TRAINED["t768"]
+
 ENGINES = {
+    "t768": ("rvm", ROOT / "models" / T768_FILE),
     "rtx_vsr": ("rtx_vsr", None),
     "dlss5": ("dlss5", None),
     "rvm_fast": ("rvm", ROOT / "models" / "rvm_mobilenetv3_fp32.onnx"),
@@ -46,6 +51,7 @@ ENGINES = {
 }
 
 ENGINE_TAGS = {
+    "t768": "t768",
     "rtx_vsr": "rtxvsr",
     "dlss5": "dlss5",
     "rvm_fast": "rvm1",
@@ -85,6 +91,13 @@ def _offline_child_env(args: argparse.Namespace, base_env: dict[str, str] | None
     env["PYTHONIOENCODING"] = "utf-8:replace"
     provider_text = env.get("PT_ONNX_PROVIDERS", "")
     wants_trt = "TensorrtExecutionProvider" in [p.strip() for p in provider_text.split(",") if p.strip()]
+    if getattr(args, "engine", "") == "t768":
+        apply_runtime_dll_paths(env)
+        env.pop("PT_OFFLINE_RVM_TRT", None)
+        env.pop("PT_OFFLINE_MATANYONE2_TRT", None)
+        if _env_flag_enabled(env, "PT_OFFLINE_T768_TRT_ENABLE"):
+            env["PT_ONNX_PROVIDERS"] = TRT_PROVIDER_CHAIN
+            return env
     if getattr(args, "engine", "") == "rvm_fast" and _env_flag_enabled(env, "PT_OFFLINE_RVM_TRT_ENABLE"):
         try:
             rvm_cache_dir = cache_dir_for_model(TRT_MODEL_RVM, scope="offline")
@@ -302,7 +315,9 @@ def _base_cmd(args: argparse.Namespace, src: Path, out: Path) -> list[str]:
         cmd.extend(["--matanyone2-prepass", prepass])
     cmd.extend(["--preset", str(args.preset)])
     cmd.extend(["--cq", str(getattr(args, "cq", RVM_DEFAULT_ARGS["cq"]))])
-    if engine == "rvm":
+    if args.engine == "t768":
+        cmd.extend(["--input-size", str(T768_SIZE), "--rvm-downsample-ratio", "1.0", "--sbs-batch"])
+    elif engine == "rvm":
         cmd.extend(["--input-size", str(args.input_size)])
         cmd.extend(["--rvm-downsample-ratio", str(args.rvm_downsample_ratio)])
         cmd.append("--sbs-batch")
@@ -341,16 +356,51 @@ def _print_warmup_notice() -> None:
         )
 
 
+def _probe_source(src: Path) -> VideoProbeMetadata | None:
+    try:
+        return probe_video_metadata(src, strict=True)
+    except (VideoProbeError, OSError) as exc:
+        print(f"[offline] ERROR: cannot probe source video: {src} ({exc})", flush=True)
+        return None
+
+
+def _missing_matting_model(args: argparse.Namespace) -> str:
+    if args.engine not in {"matanyone2", "matanyone2_medium"}:
+        return ""
+    models = ROOT / "models"
+    model = models / f"matanyone2_onnx_{args.matanyone2_size}_bs1"
+    # Match the legacy folder accepted by both offline passthrough tools.
+    if not model.exists() and (models / "matanyone2_onnx").exists():
+        model = models / "matanyone2_onnx"
+    for name in ("manifest.json", "matanyone2_image_key.onnx", "matanyone2_mask_memory.onnx",
+                 "matanyone2_first_frame_refine.onnx", "matanyone2_propagate.onnx"):
+        graph = model / name
+        if not graph.is_file():
+            return f"missing MatAnyone2 model: {graph}. See models/get_matanyone2_model_readme.txt."
+    if args.engine == "matanyone2":
+        for stage in ("language_encoder", "image_encoder", "decoder"):
+            for suffix in (".onnx", ".onnx.data"):
+                path = models / "sam3_onnx" / f"sam3_{stage}{suffix}"
+                if not path.is_file():
+                    return (
+                        f"missing SAM3 model: {path}. See download_sam3-onnx-models.txt "
+                        "or select YOLO26m + EfficientSAM."
+                    )
+    return ""
+
+
 def _run_one(args: argparse.Namespace, src: Path) -> int:
     gpu_requirement = detect_nvidia_gpu_requirement()
     if gpu_requirement.detected and not gpu_requirement.supported:
         print(f"[offline] ERROR: {unsupported_gpu_message(gpu_requirement)}", flush=True)
         return 3
-    meta = probe_video_metadata(src)
+    meta = _probe_source(src)
+    if meta is None:
+        return 4
     decision = select_backend(meta.timing, meta.codec, meta.color)
     if decision.verdict == "block":
         print(
-            "[offline] ERROR: unsupported source video. "
+            f"[offline] ERROR: unsupported source video: {src}. "
             f"input codec={meta.codec.codec_name or 'unknown'} "
             f"profile={meta.codec.profile or 'unknown'} "
             f"pix_fmt={meta.codec.pix_fmt or 'unknown'} "
@@ -390,6 +440,10 @@ def _run_one(args: argparse.Namespace, src: Path) -> int:
     if out.exists() and args.skip_existing:
         print(f"[offline] skip existing: {out}")
         return 0
+    model_error = _missing_matting_model(args)
+    if model_error:
+        print(f"[offline] ERROR: {model_error}", flush=True)
+        return 2
     out.parent.mkdir(parents=True, exist_ok=True)
     if args.engine == "dlss5":
         from offline.dlss5_offline import run_dlss5
@@ -543,7 +597,9 @@ def _run_segments(args: argparse.Namespace, src: Path) -> int:
     if gpu_requirement.detected and not gpu_requirement.supported:
         print(f"[offline] ERROR: {unsupported_gpu_message(gpu_requirement)}", flush=True)
         return 3
-    meta = probe_video_metadata(src)
+    meta = _probe_source(src)
+    if meta is None:
+        return 4
     total_duration = float(meta.timing.duration or 0.0)
     error = _validate_segments(segments, total_duration)
     if error:
@@ -700,6 +756,14 @@ def main(argv: list[str] | None = None) -> int:
     batch.set_defaults(out="", start=0.0, duration=0.0)
 
     args = parser.parse_args(argv)
+    missing = [name for name in ("ffprobe", "ffmpeg") if not shutil.which(name)]
+    if missing:
+        print(
+            f"[offline] ERROR: missing video tools: {', '.join(missing)}. "
+            "Restore ffprobe.exe and ffmpeg.exe beside pt_core.exe or add both tools to PATH.",
+            flush=True,
+        )
+        return 1
     if args.engine == "matanyone2":
         print("[offline] MatAnyone2 requires an NVIDIA GPU with at least 16GB VRAM.", flush=True)
         vram = _gpu_vram_gb()

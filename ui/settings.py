@@ -7,6 +7,8 @@ from pathlib import Path
 from media_library import safe_resolve_path
 
 from media_library import is_unc_path
+from utils.player_models import LIVE_DEFAULT, OFFLINE_DEFAULT, live_model
+from utils.realtime_matte import DEFAULT_MATTE, selected_matte
 from ui.i18n import system_language
 from utils.si_filter import (
     DEFAULT_DUB_MODE,
@@ -31,18 +33,20 @@ def _setting_value(data: dict, key: str, default):
     return default if value is None or value == "" else value
 
 
-def _two_dvr_strength_value(value, default: float = 1.0) -> float:
+def _two_dvr_strength_value(value, default: float = 0.5) -> float:
     try:
         strength = float(value)
     except (TypeError, ValueError):
         strength = default
-    return max(0.1, min(3.0, strength))
+    return max(0.1, min(2.5, strength))
 
 LIGHT_MATCH_PRESETS = {
     "home_warm": {"temp_k": 4000, "tint": 0, "exposure_ev": 0.0, "contrast": 1.0, "gamma": 1.0, "saturation": 1.0},
     "daylight": {"temp_k": 6500, "tint": 0, "exposure_ev": 0.0, "contrast": 1.0, "gamma": 1.0, "saturation": 1.0},
     "night_cool": {"temp_k": 8000, "tint": 0, "exposure_ev": 0.0, "contrast": 1.0, "gamma": 1.0, "saturation": 1.0},
 }
+
+TWO_DVR_STRENGTH_OPTIONS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5)
 
 DEFAULT_HTTP_PORT = 8200
 DEFAULT_SERVER_NAME = "Thru3D Media Server"  # config.py fallback when PT_SERVER_NAME is unset.
@@ -90,19 +94,21 @@ DEFAULTS = {
     "dlss5_face_skin_protection": 0.0,
     "dlss5_grain_preservation": 0.0,
     "dlss5_auto_mask": False,
-    "two_dvr_live_model": "base",
-    "two_dvr_live_hole_fill": "soft_shift",
+    "two_dvr_live_model": LIVE_DEFAULT,
+    "two_dvr_live_hole_fill": "stretch",
     "two_dvr_live_eye_distance": 65.0,
-    "two_dvr_live_strength": 1.0,
+    "two_dvr_live_strength": 0.5,
     "background_color": "00FF00",
     "alpha_stride": 1,
+    "realtime_matte": DEFAULT_MATTE,
     "quality_speed": "ultrafast",
     "offline_quality_speed": "medium",
     "offline_single_source_projection": "auto",
     "offline_single_source_fov": 180,
     "offline_batch_source_projection": "auto",
     "offline_batch_source_fov": 180,
-    "two_dvr_depth_stabilizer": "default",
+    "two_dvr_offline_model": OFFLINE_DEFAULT,
+    "two_dvr_offline_hole_fill": "layered",
     "offline_sam3_prompt": "person",
     "offline_single_time_segments": [],
     "offline_single_trt_rvm_enabled": True,
@@ -229,6 +235,7 @@ class Settings:
                 loaded = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
                 if isinstance(loaded, dict):
                     self.data.update({k: v for k, v in loaded.items() if not str(k).startswith("defaults_migrated_")})
+                    self.data["realtime_matte"] = selected_matte(self.data.get("realtime_matte"))
                     if "quality_speed" in loaded and "offline_quality_speed" not in loaded:
                         self.data["offline_quality_speed"] = quality_speed_value(loaded.get("quality_speed"), "medium")
                         self.data["quality_speed"] = DEFAULTS["quality_speed"]
@@ -304,6 +311,13 @@ class Settings:
                         if str(self.data.get("passthrough_seek_route_policy") or "").lower() == "profile":
                             self.data["passthrough_seek_route_policy"] = "all"
                         self._mark_migration_done("20260914_seek_route_policy_all")
+                    if not self._migration_done("20261229_thru3d_depth_default", loaded):
+                        # The project's own depth model is the default from now on. Until now the choice was one
+                        # between sizes of ZipDepth, so what is stored moves once to the same size of the new
+                        # model; ZipDepth can be chosen again. The converter's 1024 has no counterpart and stays.
+                        for key in ("two_dvr_live_model", "two_dvr_offline_model"):
+                            self.data[key] = {"zipdepth": "thru3d", "zipdepth_512": "thru3d_512"}.get(self.data[key], self.data[key])
+                        self._mark_migration_done("20261229_thru3d_depth_default")
             except Exception:
                 pass
 
@@ -338,6 +352,12 @@ class Settings:
         if modes == ["green", "alpha"]:
             return "all"
         return ",".join(modes) if modes else "none"
+
+    def realtime_env(self) -> dict[str, str]:
+        # Offline conversion shares server_env(), but keeps its own model selection.
+        env = self.server_env()
+        env["PT_REALTIME_MATTE"] = selected_matte(self.data.get("realtime_matte"))
+        return env
 
     def server_env(self) -> dict[str, str]:
         passthrough_max_fps = _setting_value(self.data, "passthrough_max_fps", 0)
@@ -447,7 +467,7 @@ class Settings:
             "PT_ALPHA_2D_ENABLE": "1" if self.data.get("mode_2d", DEFAULTS["mode_2d"]) else "0",
             "PT_ALPHA_2D_PROJECTION": str(self.data.get("alpha_2d_projection") or "fisheye"),
             "PT_ALPHA_2D_DISTANCE_M": str(_setting_value(self.data, "alpha_2d_distance_m", 4.0)),
-            "PT_TWO_DVR_MODEL": str(DEFAULTS["two_dvr_live_model"]),
+            "PT_TWO_DVR_MODEL": live_model(self.data.get("two_dvr_live_model")),
             "PT_TWO_DVR_HOLE_FILL": str(DEFAULTS["two_dvr_live_hole_fill"]),
             "PT_TWO_DVR_EYE_DISTANCE_MM": str(DEFAULTS["two_dvr_live_eye_distance"]),
             "PT_TWO_DVR_STRENGTH": str(_two_dvr_strength_value(
@@ -461,9 +481,9 @@ class Settings:
             "PT_SUBTITLE_YAW": str(self.data.get("subtitle_yaw") or 0.0),
             "PT_SUBTITLE_PITCH": str(self.data.get("subtitle_pitch") or 0.0),
             "PT_SUBTITLE_FONT_SCALE": str(self.data.get("subtitle_font_scale") or 0.045),
-            "PT_SUBTITLE_OUTLINE_SCALE": str(self.data.get("subtitle_outline_scale") or 0.08),
-            "PT_SUBTITLE_MARGIN_V_SCALE": str(self.data.get("subtitle_margin_v_scale") or 0.08),
-            "PT_SUBTITLE_ALPHA": str(self.data.get("subtitle_alpha") or 1.0),
+            "PT_SUBTITLE_OUTLINE_SCALE": str(_setting_value(self.data, "subtitle_outline_scale", 0.08)),
+            "PT_SUBTITLE_MARGIN_V_SCALE": str(_setting_value(self.data, "subtitle_margin_v_scale", 0.08)),
+            "PT_SUBTITLE_ALPHA": str(_setting_value(self.data, "subtitle_alpha", 1.0)),
             "PT_SUBTITLE_OUTLINE_COLOR": str(self.data.get("subtitle_outline_color") or "000000"),
             "PT_SUBTITLE_V360": "1" if self.data.get("subtitle_v360") else "0",
             "PT_ONNX_PROVIDERS": "CUDAExecutionProvider,CPUExecutionProvider",

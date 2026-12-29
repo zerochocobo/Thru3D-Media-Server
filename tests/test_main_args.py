@@ -12,6 +12,17 @@ import main
 
 
 class MainArgsTests(unittest.TestCase):
+    def test_ui_worker_honors_utf8_even_with_legacy_windows_stdio(self) -> None:
+        import io
+
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding="ascii", errors="replace")
+        with patch.dict(os.environ, {"PYTHONIOENCODING": "utf-8:replace"}), \
+                patch.object(sys, "stdout", stream), patch.object(sys, "stderr", None):
+            main._force_line_buffered_stdio()
+            print("损坏.mp4", end="", flush=True)
+        self.assertEqual(raw.getvalue(), "损坏.mp4".encode("utf-8"))
+
     def test_startup_plan_includes_configured_long_running_steps(self) -> None:
         with (
             patch.object(config, "DLNA_ALL_VIDEOS_ENABLED", True),

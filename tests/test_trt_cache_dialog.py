@@ -226,18 +226,7 @@ class TensorRTCacheDialogTests(unittest.TestCase):
         from ui.widgets import trt_cache_dialog
         from utils.tensorrt_runtime_libs import TensorRTRuntimeLibStatus
 
-        class _Signal:
-            def connect(self, _callback):
-                pass
-
-        class _Process:
-            stdout = _Signal()
-            stderr = _Signal()
-            finished = _Signal()
-
-            def __init__(self, *_args, **_kwargs):
-                pass
-
+        class _Process(trt_cache_dialog.HiddenProcess):
             def start(self, exe, args, env=None):
                 captured["exe"] = exe
                 captured["args"] = args
@@ -279,18 +268,7 @@ class TensorRTCacheDialogTests(unittest.TestCase):
         from ui.widgets import trt_cache_dialog
         from utils.tensorrt_runtime_libs import TensorRTRuntimeLibStatus
 
-        class _Signal:
-            def connect(self, _callback):
-                pass
-
-        class _Process:
-            stdout = _Signal()
-            stderr = _Signal()
-            finished = _Signal()
-
-            def __init__(self, *_args, **_kwargs):
-                pass
-
+        class _Process(trt_cache_dialog.HiddenProcess):
             def start(self, exe, args, env=None):
                 captured["exe"] = exe
                 captured["args"] = args

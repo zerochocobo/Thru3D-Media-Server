@@ -12,6 +12,21 @@ from utils.gpu_requirements import GpuRequirementResult
 
 
 class TensorRTRuntimeLibTests(unittest.TestCase):
+    def test_incomplete_wheel_does_not_publish_partial_libraries(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            target = root / "nvinfer_10.dll"
+            target.touch()
+            whl = root / "partial.whl"
+            with zipfile.ZipFile(whl, "w") as archive:
+                archive.writestr("tensorrt_libs/nvinfer_10.dll", b"complete")
+            gpu = GpuRequirementResult(True, True, name="GPU", compute_capability="12.0")
+            with patch.object(trt_libs, "detect_nvidia_gpu_requirement", return_value=gpu):
+                self.assertIn(target.name, trt_libs.check_tensorrt_runtime_libs(root).missing)
+                with self.assertRaisesRegex(RuntimeError, "required DLLs"):
+                    trt_libs.extract_required_tensorrt_libs(whl, root)
+            self.assertEqual(target.stat().st_size, 0)
+
     def test_sm_resource_name(self) -> None:
         self.assertEqual(trt_libs.sm_resource_name("12.0"), "nvinfer_builder_resource_sm120_10.dll")
         self.assertEqual(trt_libs.sm_resource_name("8.9"), "nvinfer_builder_resource_sm89_10.dll")

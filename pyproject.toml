@@ -10,9 +10,11 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     # onnxruntime-gpu provides the Python onnxruntime package with CUDA support.
     # Do not add CPU-only onnxruntime; it overrides the CUDA-capable package.
-    "onnxruntime-gpu>=1.19",
+    "onnxruntime-gpu==1.28.0; sys_platform == 'win32' and platform_machine == 'AMD64'",
+    "onnxruntime-gpu>=1.19; sys_platform != 'win32' or platform_machine != 'AMD64'",
     "numpy>=1.26,<2.1",
     "opencv-python>=4.10",
+    "moderngl>=5.12,<6",
     "pillow>=10",
     "PySide6-Essentials>=6.7",
     # Self-contained CUDA 12.x runtime so the venv (and `uv sync`) does not depend
@@ -44,6 +46,14 @@ override-dependencies = [
 ]
 
 [tool.uv.sources]
+# Microsoft onnxruntime-cuda-12 feed. The PyPI wheel of the same version
+# targets CUDA 13. Keep the full SM120-enabled wheel with our CUDA 12 stack.
+onnxruntime-gpu = { index = "ort-cuda12", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'" }
+
+[[tool.uv.index]]
+name = "ort-cuda12"
+url = "https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/"
+explicit = true
 
 [dependency-groups]
 dev = [

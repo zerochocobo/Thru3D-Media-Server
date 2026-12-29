@@ -9,7 +9,8 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushB
 
 from ui.services.hidden_process import HiddenProcess
 from ui.log_sanitizer import clean_log_text
-from ui.services.process_helpers import base_environment, offline_trt_warmup_command, trt_warmup_command
+from ui.services.process_helpers import ROOT, base_environment, offline_trt_warmup_command, trt_warmup_command, two_dvr_command
+from utils.player_models import VIDEO_MODELS, graph_path, label
 from utils.tensorrt_runtime_libs import (
     TENSORRT_CU12_LIBS_WHL_URL,
     TENSORRT_CU12_LIBS_WHL_SIZE_BYTES,
@@ -44,6 +45,8 @@ class TensorRTConfigDialog(QDialog):
         super().__init__(parent)
         self.i18n = i18n
         self.model_key = normalized_model_key(model_key)
+        self.depth = self.model_key in VIDEO_MODELS
+        self.precision = "FP16" if self.depth else "FP32"
         self.scope = "offline" if self.model_key == TRT_MODEL_RVM and str(scope or "").lower() == "offline" else None
         self.process: HiddenProcess | None = None
         self.download_signals = _TensorRTDownloadSignals(self)
@@ -116,6 +119,8 @@ class TensorRTConfigDialog(QDialog):
 
     def _status(self) -> str:
         try:
+            if self.depth:
+                return "ready" if engine_artifact_paths(self._manifest_path().parent) else "missing"
             return cache_status(model_key=self.model_key, scope=self.scope)
         except Exception:
             return "failed"
@@ -136,17 +141,23 @@ class TensorRTConfigDialog(QDialog):
         self.progress.setFormat(f"{percent}%")
 
     def _model_display_name(self) -> str:
+        if self.depth:
+            return label(self.model_key)
         if self.model_key == TRT_MODEL_MATANYONE2:
             return model_label(self.model_key)
         path = source_model_path(self.model_key)
         return path.name if path.name else str(path)
 
     def _description_text(self) -> str:
+        if self.depth:
+            return ""
         if self.model_key == TRT_MODEL_MATANYONE2:
             return self.i18n.t("trt.description_matanyone2")
         return self.i18n.t("trt.description")
 
     def _manifest_path(self):
+        if self.depth:
+            return ROOT / "runtime_cache" / "da3_trt" / self.model_key / "manifest.json"
         if self.scope is None:
             return manifest_path(self.model_key)
         return manifest_path(self.model_key, scope=self.scope)
@@ -168,10 +179,10 @@ class TensorRTConfigDialog(QDialog):
     def _refresh(self, reset_progress: bool = True) -> None:
         libs = check_tensorrt_runtime_libs()
         status = self._status()
-        manifest = load_manifest_for_model(self.model_key, scope=self.scope) or {}
+        manifest = {} if self.depth else load_manifest_for_model(self.model_key, scope=self.scope) or {}
         saved_fp = manifest.get("fingerprint") if isinstance(manifest.get("fingerprint"), dict) else {}
         try:
-            actual_fp = collect_fingerprint(self.model_key)
+            actual_fp = {} if self.depth else collect_fingerprint(self.model_key)
         except Exception:
             actual_fp = {}
         fp = saved_fp if status == "ready" and saved_fp else actual_fp or saved_fp
@@ -192,12 +203,14 @@ class TensorRTConfigDialog(QDialog):
                             pass
         details = [
             f"{self.i18n.t('trt.model')}: {self._model_display_name()}",
-            f"{self.i18n.t('trt.precision')}: FP32",
+            f"{self.i18n.t('trt.precision')}: {self.precision}",
             f"{self.i18n.t('trt.gpu')}: {fp.get('gpu_name') or libs.gpu_name or '-'}",
             f"{self.i18n.t('trt.driver')}: {fp.get('driver_version') or '-'}",
             f"{self.i18n.t('trt.tensorrt')}: {fp.get('trt_version') or '-'}",
             f"{self.i18n.t('trt.cache_path')}: {self._compact_path(self._manifest_path().parent)}",
         ]
+        if self.depth:
+            details = [*details[:3], details[-1]]
         if libs.frozen:
             details.append(f"{self.i18n.t('trt.runtime_lib_path')}: {self._compact_path(Path(libs.lib_dir))}")
             if libs.compute_capability:
@@ -244,7 +257,10 @@ class TensorRTConfigDialog(QDialog):
         if libs.frozen and not libs.ready:
             self._refresh()
             return
-        if self.model_key == TRT_MODEL_MATANYONE2:
+        if self.depth:
+            graph = graph_path(ROOT, self.model_key)
+            missing_text = "" if graph.is_file() else str(graph)
+        elif self.model_key == TRT_MODEL_MATANYONE2:
             missing = [path for path in matanyone2_trt_source_model_paths().values() if not path.is_file()]
             missing_text = ", ".join(str(path) for path in missing)
         else:
@@ -265,7 +281,7 @@ class TensorRTConfigDialog(QDialog):
         self.stage_label.setText(
             self.i18n.t("trt.building_model").format(
                 model=self._model_display_name(),
-                precision="FP32",
+                precision=self.precision,
             )
         )
         self.engines_label.setText("")
@@ -279,7 +295,11 @@ class TensorRTConfigDialog(QDialog):
         process.stdout.connect(self._read_process_output)
         process.stderr.connect(self._read_process_output)
         process.finished.connect(self._build_finished)
-        if self.scope == "offline":
+        if self.depth:
+            self.progress.setRange(0, 0)
+            exe, base_args = two_dvr_command()
+            args = [*base_args, "build-trt", "--model", self.model_key]
+        elif self.scope == "offline":
             exe, args = offline_trt_warmup_command()
         else:
             exe, base_args = trt_warmup_command()
@@ -378,6 +398,13 @@ class TensorRTConfigDialog(QDialog):
             return
         self._append_build_log(text)
         for line in text.splitlines():
+            if self.depth and line.startswith("[2dvr] preparing "):
+                self.stage_label.setText(line[7:])
+            if self.depth and "build-trt:" in line:
+                detail = line.split("build-trt:", 1)[1].strip()
+                if "failed:" in detail or "missing runtime:" in detail:
+                    self.build_error_text = detail
+                self.stage_label.setText(detail)
             if line.startswith("STAGE:"):
                 parts = line.split(":", 3)
                 if len(parts) >= 3:
@@ -400,6 +427,10 @@ class TensorRTConfigDialog(QDialog):
 
     def _build_finished(self, exit_code: int) -> None:
         self.process = None
+        if self.depth:
+            self.progress.setRange(0, 100)
+            if exit_code == 0 and self._status() != "ready":
+                exit_code = 1
         if exit_code == 0:
             self.build_error_text = ""
             self.progress.setRange(0, 100)
@@ -415,13 +446,20 @@ class TensorRTConfigDialog(QDialog):
 
     def _cancel_build(self) -> None:
         if self.process is not None:
+            self.process.finished.disconnect(self._build_finished)
+            self.process.stdout.disconnect(self._read_process_output)
+            self.process.stderr.disconnect(self._read_process_output)
             self.process.kill()
             self.process = None
         self.build_error_text = ""
         self._refresh()
 
     def _delete_cache(self) -> None:
-        clear_cache(self.model_key, scope=self.scope)
+        if self.depth:
+            for engine in engine_artifact_paths(self._manifest_path().parent):
+                engine.unlink(missing_ok=True)
+        else:
+            clear_cache(self.model_key, scope=self.scope)
         self._refresh()
 
     def closeEvent(self, event) -> None:

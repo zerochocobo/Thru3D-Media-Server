@@ -50,7 +50,7 @@ class OfflineProcess(QObject):
         self.output.emit(
             "[offline] GPU runtime initialization may take a while on first use. "
             "If this is the first offline run after installation or a driver/model update, "
-            "the window can stay quiet for 1-3 minutes while CUDA/ONNX Runtime caches are built.\n"
+            "building the CUDA/ONNX Runtime caches can take several minutes.\n"
         )
         if self.process.start(program, [*base_args, *args], cwd=ROOT, env=merged_env):
             self.state_changed.emit(True)

@@ -1,20 +1,11 @@
-"""Offline 2D -> VR/3D converter (DA3 depth + stereo + projection).
-
-Mirrors the CLI shape of ``offline/convert.py`` (``single`` / ``batch`` with
-``--start`` / ``--duration`` / ``--segment`` / ``--out-dir`` / ``--recursive`` /
-``--skip-existing``) but runs a self-contained pipeline:
-
-    ffmpeg decode (rgb24) -> DA3 ONNX depth -> stereo warp -> VR projection
-    -> ffmpeg encode (hevc_nvenc) + audio copy
-
-Depth comes from :mod:`offline.da3_depth` (ORT, da3_small/base.onnx). Stereo and
-projection are pure numpy in :mod:`offline.two_dvr_render`.
-"""
+"""Offline 2D-to-3D and VR conversion with the player video pipeline."""
 from __future__ import annotations
 
 import argparse
 import json
-import queue
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 import subprocess
 import sys
 import threading
@@ -35,7 +26,11 @@ from utils.runtime_dll_paths import apply_runtime_dll_paths
 apply_runtime_dll_paths()
 
 from offline import two_dvr_render as render
-from offline.da3_depth import Da3DepthEngine, ensure_model_available, trt_engine_cached
+from offline.player_depth import VideoModel, session_for
+from offline.two_dvr_audio import audio_input_args, has_audio, mux_segment_audio
+from utils.player_models import OFFLINE_DEFAULT, VIDEO_MODELS
+from offline.player_stereo import FILL_MODES, LAYERED, PlayerStereo
+from offline.da3_depth import Da3DepthEngine, ensure_model_available, require_trt_engine
 from utils.offline_outputs import (
     discard_pending_output,
     is_internal_intermediate_name,
@@ -43,6 +38,7 @@ from utils.offline_outputs import (
     publish_pending_output,
 )
 from utils.subprocess_hidden import hidden_subprocess_kwargs
+from utils.two_dvr_manifest import conversion_spec, read_conversion_spec, save_conversion_spec
 from utils.vr_naming import TWO_DVR_SUFFIX
 
 import shutil
@@ -87,10 +83,9 @@ def _estimated_frames(fps: float, duration: float) -> int:
 
 
 def _clip_expected_frames(fps: float, total_duration: float, start: float, duration: float) -> int:
+    clip_duration = max(0.0, float(total_duration or 0.0) - max(0.0, float(start or 0.0)))
     if duration > 0:
-        clip_duration = duration
-    else:
-        clip_duration = max(0.0, float(total_duration or 0.0) - max(0.0, float(start or 0.0)))
+        clip_duration = min(clip_duration, duration) if total_duration > 0 else duration
     return _estimated_frames(fps, clip_duration)
 
 
@@ -114,7 +109,7 @@ def _progress_message(done: int, total: int, started: float) -> str:
 def probe_video(path: Path) -> tuple[int, int, float, float]:
     cmd = [
         FFPROBE, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate:format=duration",
+        "-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,duration:format=duration",
         "-of", "json", str(path),
     ]
     raw = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace",
@@ -123,8 +118,8 @@ def probe_video(path: Path) -> tuple[int, int, float, float]:
     stream = (data.get("streams") or [{}])[0]
     width = int(stream.get("width") or 0)
     height = int(stream.get("height") or 0)
-    fps = _parse_fps(stream.get("avg_frame_rate") or stream.get("r_frame_rate") or "0")
-    duration = float((data.get("format") or {}).get("duration") or 0.0)
+    fps = _parse_fps(stream.get("avg_frame_rate")) or _parse_fps(stream.get("r_frame_rate"))
+    duration = float(stream.get("duration") or (data.get("format") or {}).get("duration") or 0.0)
     if width <= 0 or height <= 0 or fps <= 0:
         raise RuntimeError(f"invalid video metadata for {path}: {width}x{height} fps={fps}")
     return width, height, fps, duration
@@ -137,17 +132,6 @@ def _parse_fps(rate: str) -> float:
         den_f = float(den)
         return float(num) / den_f if den_f else 0.0
     return float(text or 0.0)
-
-
-def _has_audio(path: Path) -> bool:
-    cmd = [FFPROBE, "-v", "error", "-select_streams", "a:0",
-           "-show_entries", "stream=index", "-of", "csv=p=0", str(path)]
-    try:
-        out = subprocess.check_output(cmd, text=True, encoding="utf-8", errors="replace",
-                                      **hidden_subprocess_kwargs())
-        return bool(out.strip())
-    except Exception:
-        return False
 
 
 # --- sizing -----------------------------------------------------------------
@@ -175,7 +159,7 @@ def _time_tag(seconds: float) -> str:
 
 
 def output_path(src: Path, out_dir: Path | None, projection: str, variant: str,
-                start: float, duration: float, segments: list | None = None) -> Path:
+                start: float, duration: float, segments: list | None = None, fill: str = "") -> Path:
     parent = out_dir if out_dir else src.parent
     proj_tag = {"flat3d": "flat3d", "hequirect": "heq180", "fisheye": "fish180"}.get(projection, projection)
     if segments:
@@ -186,9 +170,11 @@ def output_path(src: Path, out_dir: Path | None, projection: str, variant: str,
         seg = f"_S{_time_tag(start)}"
     else:
         seg = ""
+    mode_tag = f"_{fill}" if fill in FILL_MODES else ""
     if projection == render.PROJECTION_FLAT_3D:
-        return parent / f"{src.stem}{seg}{TWO_DVR_SUFFIX}.mp4"
-    return parent / f"{src.stem}{OUTPUT_MARKER}{variant}_{proj_tag}_LR_SBS{seg}.mp4"
+        tag = f"_{variant}{mode_tag}" if mode_tag else ""
+        return parent / f"{src.stem}{tag}{seg}{TWO_DVR_SUFFIX}.mp4"
+    return parent / f"{src.stem}{OUTPUT_MARKER}{variant}{mode_tag}_{proj_tag}_LR_SBS{seg}.mp4"
 
 
 # --- ffmpeg decode / encode -------------------------------------------------
@@ -211,18 +197,9 @@ def _encode_proc(src: Path, out: Path, out_w: int, out_h: int, fps: float,
     cmd = [FFMPEG, "-v", "error", "-y",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{out_w}x{out_h}",
            "-r", f"{fps:.6f}", "-i", "-"]
-    if with_audio:
-        # Audio is taken from the source as a second input, trimmed to match the
-        # same [start, start+duration) window used for the video frames.
-        if start > 0:
-            cmd += ["-ss", f"{start:.3f}"]
-        if duration > 0:
-            cmd += ["-t", f"{duration:.3f}"]
-        cmd += ["-i", str(src), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", "aac", "-b:a", "192k"]
-    else:
-        cmd += ["-map", "0:v:0"]
+    cmd += audio_input_args(src, start, duration, with_audio)
     cmd += ["-c:v", config.PASSTHROUGH_VCODEC, "-preset", str(preset), "-b:v", str(bitrate),
-            "-pix_fmt", "yuv420p", "-shortest", str(out)]
+            "-pix_fmt", "yuv420p", str(out)]
     return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                             **hidden_subprocess_kwargs())
 
@@ -263,6 +240,8 @@ def _reset_renderer(renderer) -> None:
 
 
 def _temporal_log(args) -> str:
+    if args.hole_fill in FILL_MODES:
+        return ""
     norm = bool(getattr(args, "temporal_norm", render.DEFAULT_TEMPORAL_NORM))
     norm_alpha = float(getattr(args, "temporal_norm_alpha", render.DEFAULT_TEMPORAL_NORM_ALPHA))
     depth_alpha = float(getattr(args, "temporal_depth_alpha", render.DEFAULT_TEMPORAL_DEPTH_ALPHA))
@@ -288,6 +267,8 @@ def _depth_stabilizer_mode(args) -> str:
 
 
 def _depth_stabilizer_log(args) -> str:
+    if args.hole_fill in FILL_MODES:
+        return "depth_stabilizer=scene_lock"
     mode = _depth_stabilizer_mode(args)
     if mode == DEPTH_STABILIZER_NVDS:
         return "depth_stabilizer=nvds"
@@ -322,7 +303,7 @@ def _create_depth_stabilizer(args, proc_w: int, proc_h: int):
 
 
 def _render_depth_item(renderer, frame: np.ndarray, value: np.ndarray, depth_stabilizer) -> np.ndarray:
-    if depth_stabilizer is None:
+    if depth_stabilizer is None and not isinstance(renderer, PlayerStereo):
         return renderer.render(frame, value)
     return renderer.render_near(frame, value)
 
@@ -338,12 +319,18 @@ def _effective_3d_bitrate(args, src) -> int:
     return eff
 
 
-def _make_renderer(proc_w, proc_h, args):
-    """GPU renderer for the flat3d + inverse_warp fast path when available and
-    requested; CPU StereoRenderer otherwise."""
+def _make_renderer(proc_w, proc_h, args, engine=None):
+    """Select the player pipeline or an explicitly requested legacy DA3 renderer."""
     gpu = getattr(args, "gpu_render", "auto")
     eligible = args.hole_fill in (render.HOLE_FILL_INVERSE_WARP, render.HOLE_FILL_SOFT_SHIFT)
     eye_distance = render.effective_eye_distance_mm(args.eye_distance, getattr(args, "strength", render.DEFAULT_STRENGTH))
+    if args.hole_fill in FILL_MODES:
+        from offline.two_dvr_gpu import gpu_available
+        cuda = gpu != "off" and gpu_available()
+        if gpu == "on" and not cuda:
+            raise RuntimeError("CuPy GPU rendering requested but CUDA is unavailable")
+        return PlayerStereo(proc_w, proc_h, engine, mode=args.hole_fill, strength=eye_distance / 65,
+                            projection=args.projection, flat_fov=args.flat_fov, cuda=cuda)
     temporal_kwargs = _temporal_kwargs(args)
     if gpu != "off" and eligible:
         try:
@@ -368,13 +355,13 @@ def _make_renderer(proc_w, proc_h, args):
     )
 
 
-def convert_clip(src: Path, out: Path, engine: Da3DepthEngine, args, start: float, duration: float) -> int:
+def convert_clip(src: Path, out: Path, engine: VideoModel | Da3DepthEngine, args, start: float, duration: float) -> int:
     width, height, fps, total = probe_video(src)
+    with_audio = has_audio(src)
     proc_w, proc_h = _processing_size(width, height, args.max_side)
-    renderer = _make_renderer(proc_w, proc_h, args)
+    renderer = _make_renderer(proc_w, proc_h, args, engine)
     depth_stabilizer = _create_depth_stabilizer(args, proc_w, proc_h)
     out_w, out_h = renderer.out_w, renderer.out_h
-    with_audio = _has_audio(src)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     strength = render.strength_multiplier(getattr(args, "strength", render.DEFAULT_STRENGTH))
@@ -382,31 +369,35 @@ def convert_clip(src: Path, out: Path, engine: Da3DepthEngine, args, start: floa
         f"proj={args.projection} fill={args.hole_fill} strength={strength:.2f} "
         f"{_temporal_log(args)} {_depth_stabilizer_log(args)} model={args.model} depth={engine.providers[0]}")
 
-    dec = _decode_proc(src, start, duration, proc_w, proc_h)
     eff_bitrate = _effective_3d_bitrate(args, src)
     pending = pending_output_path(out)
-    enc = _encode_proc(src, pending, out_w, out_h, fps, start, duration, args.preset, eff_bitrate, with_audio)
-    started = time.time()
-    _reset_renderer(renderer)
     expected_frames = _clip_expected_frames(fps, total, start, duration)
-    count, dec_err, enc_err = _pump_pipeline(
-        dec,
-        enc,
-        engine,
-        renderer,
-        proc_w,
-        proc_h,
-        started,
-        total_frames=expected_frames,
-        depth_stabilizer=depth_stabilizer,
-    )
-
-    if enc.returncode not in (0, None):
-        log(f"encode failed rc={enc.returncode}: {enc_err.strip()[:400]}")
+    dec = _decode_proc(src, start, duration, proc_w, proc_h)
+    enc = None
+    try:
+        enc = _encode_proc(src, pending, out_w, out_h, fps, start, expected_frames / fps,
+                           args.preset, eff_bitrate, with_audio)
+        started = time.time()
+        count = _pump_segment(dec, enc, engine, renderer, proc_w, proc_h, started,
+                              total_frames=expected_frames, depth_stabilizer=depth_stabilizer)
+        enc.stdin.close()
+    except BaseException:
+        dec.kill()
+        dec.wait()
+        if enc is not None:
+            enc.kill()
+            enc.wait()
         discard_pending_output(pending)
-        return 1
-    if count == 0:
-        log(f"no frames decoded: {dec_err.strip()[:400]}")
+        raise
+    finally:
+        if isinstance(renderer, PlayerStereo):
+            renderer.close()
+        dec.stdout.close()
+    dec_err = dec.stderr.read().decode("utf-8", "replace")
+    enc_err = enc.stderr.read().decode("utf-8", "replace")
+    dec_rc, enc_rc = dec.wait(), enc.wait()
+    if dec_rc or enc_rc or not count:
+        log(f"conversion failed ({count} frames): {dec_err[-400:]} {enc_err[-400:]}")
         discard_pending_output(pending)
         return 1
     if not publish_pending_output(pending, out):
@@ -420,87 +411,6 @@ def convert_clip(src: Path, out: Path, engine: Da3DepthEngine, args, start: floa
     return 0
 
 
-def _pump_pipeline(
-    dec,
-    enc,
-    engine,
-    renderer,
-    proc_w,
-    proc_h,
-    started,
-    log_progress: bool = True,
-    total_frames: int = 0,
-    depth_stabilizer=None,
-) -> tuple[int, str, str]:
-    """3-stage pipeline so the GPU depth pass overlaps the CPU render:
-
-        T-depth : read frame + DA3 depth (GPU)  -> q_depth
-        main    : render (CPU/cv2)              -> q_out
-        T-write : encode ingest                 -> ffmpeg
-
-    The heavy stages (TensorRT run, cv2.remap, pipe IO) all release the GIL, so
-    depth(frame N+1) genuinely runs while render(frame N) does. Returns
-    (frames, decode_stderr, encode_stderr)."""
-    frame_bytes = proc_w * proc_h * 3
-    q_depth: queue.Queue = queue.Queue(maxsize=4)
-    q_out: queue.Queue = queue.Queue(maxsize=4)
-
-    def depth_stage() -> None:
-        while True:
-            raw = dec.stdout.read(frame_bytes)
-            if not raw or len(raw) < frame_bytes:
-                break
-            frame = np.frombuffer(raw, dtype=np.uint8).reshape(proc_h, proc_w, 3)
-            depth = engine.predict_batch([frame], upscale=False)[0]
-            if depth_stabilizer is not None:
-                depth = depth_stabilizer.stabilize(frame, depth)
-            q_depth.put((frame, depth))
-        q_depth.put(None)
-
-    def write_stage() -> None:
-        while True:
-            sbs = q_out.get()
-            if sbs is None:
-                break
-            try:
-                enc.stdin.write(sbs)
-            except (BrokenPipeError, OSError):
-                break
-
-    depth_t = threading.Thread(target=depth_stage, name="2dvr-depth", daemon=True)
-    write_t = threading.Thread(target=write_stage, name="2dvr-write", daemon=True)
-    depth_t.start()
-    write_t.start()
-
-    count = 0
-    while True:
-        item = q_depth.get()
-        if item is None:
-            break
-        frame, depth = item
-        sbs = _render_depth_item(renderer, frame, depth, depth_stabilizer)
-        # Copy out of the renderer's reused buffer; the writer streams the array
-        # straight to the pipe via the buffer protocol (no tobytes copy).
-        q_out.put(sbs.copy())
-        count += 1
-        if log_progress and count % 64 == 0:
-            log(f"  {_progress_message(count, total_frames, started)}")
-    q_out.put(None)
-    write_t.join()
-    depth_t.join(timeout=1.0)
-
-    if enc.stdin:
-        try:
-            enc.stdin.close()
-        except Exception:
-            pass
-    dec_err = (dec.stderr.read() or b"").decode("utf-8", "replace") if dec.stderr else ""
-    enc.wait()
-    enc_err = (enc.stderr.read() or b"").decode("utf-8", "replace") if enc.stderr else ""
-    dec.wait()
-    return count, dec_err, enc_err
-
-
 # --- run orchestration ------------------------------------------------------
 
 
@@ -510,7 +420,8 @@ def _parse_time_text(text: str) -> float | None:
         return None
     if ":" not in value:
         try:
-            return max(0.0, float(value))
+            seconds = float(value)
+            return seconds if np.isfinite(seconds) and seconds >= 0 else None
         except ValueError:
             return None
     parts = value.split(":")
@@ -550,26 +461,35 @@ def _video_files(root: Path, recursive: bool) -> list[Path]:
     return sorted(out, key=lambda p: str(p).lower())
 
 
-def _run_one(engine: Da3DepthEngine, args, src: Path) -> int:
+def _run_one(get_engine: Callable[[], VideoModel | Da3DepthEngine | None], args, src: Path) -> int:
     out_dir = Path(args.out_dir) if getattr(args, "out_dir", "") else None
     segments = getattr(args, "segment", None) or None
-    if segments:
-        out = output_path(src, out_dir, args.projection, args.model, 0.0, 0.0, segments)
-        if args.skip_existing and out.exists():
-            log(f"skip existing: {out.name}")
-            return 0
-        # Encode each segment to a temp then concat would add complexity; for v1
-        # we process the span covering all segments by running them sequentially
-        # into separate outputs is undesirable. Instead render the union as one
-        # output by concatenating segment frames.
-        return _run_segments(engine, args, src, segments, out)
     start = float(getattr(args, "start", 0.0) or 0.0)
     duration = float(getattr(args, "duration", 0.0) or 0.0)
-    out = output_path(src, out_dir, args.projection, args.model, start, duration)
+    out = output_path(src, out_dir, args.projection, args.model, start, duration, segments, args.hole_fill)
+    spec = conversion_spec(src, args)
     if args.skip_existing and out.exists():
-        log(f"skip existing: {out.name}")
-        return 0
-    if _use_pynv(args):
+        if read_conversion_spec(out) == spec:
+            log(f"skip existing: {out.name}")
+            return 0
+        log(f"no matching conversion record, rebuilding: {out.name}")
+    engine = get_engine()
+    if engine is None:
+        return 2
+    if segments:
+        rc = _run_segments(engine, args, src, segments, out)
+    else:
+        rc = _run_clip(engine, args, src, out, start, duration)
+    if rc == 0:
+        try:
+            save_conversion_spec(out, spec)
+        except (OSError, ValueError) as exc:
+            log(f"warning: cannot save conversion record for {out.name}, reuse disabled: {exc}")
+    return rc
+
+
+def _run_clip(engine, args, src: Path, out: Path, start: float, duration: float) -> int:
+    if _use_pynv(args) and (args.max_side <= 0 or max(probe_video(src)[:2]) <= args.max_side):
         try:
             from offline.two_dvr_pynv import convert_clip_pynv
             return convert_clip_pynv(src, out, engine, args, start, duration, log=log)
@@ -581,28 +501,24 @@ def _run_one(engine: Da3DepthEngine, args, src: Path) -> int:
 
 
 def _use_pynv(args) -> bool:
-    """GPU-resident pipeline is available for the flat3d + inverse_warp fast path."""
-    if _depth_stabilizer_mode(args) == DEPTH_STABILIZER_NVDS:
+    if args.hole_fill not in FILL_MODES or args.pipeline == "ffmpeg" or args.gpu_render == "off":
         return False
-    if getattr(args, "pipeline", "auto") == "ffmpeg":
-        return False
-    try:
-        from offline.two_dvr_pynv import supported
-        return supported(args.projection, args.hole_fill)
-    except Exception:
-        return False
+    from offline.two_dvr_gpu import gpu_available
+    return args.pipeline == "pynv" or gpu_available()
 
 
 def _run_segments(engine, args, src, segments, out) -> int:
     """Render multiple time segments concatenated into one SBS output."""
     width, height, fps, _ = probe_video(src)
+    with_audio = has_audio(src)
     proc_w, proc_h = _processing_size(width, height, args.max_side)
-    renderer = _make_renderer(proc_w, proc_h, args)
+    renderer = _make_renderer(proc_w, proc_h, args, engine)
     depth_stabilizer = _create_depth_stabilizer(args, proc_w, proc_h)
     out.parent.mkdir(parents=True, exist_ok=True)
     pending = pending_output_path(out)
     enc = _encode_proc(src, pending, renderer.out_w, renderer.out_h, fps, 0.0, 0.0, args.preset, _effective_3d_bitrate(args, src), False)
     total = 0
+    audio_parts = []
     total_expected = sum(_estimated_frames(fps, seg_end - seg_start) for seg_start, seg_end in segments)
     started = time.time()
     try:
@@ -611,21 +527,26 @@ def _run_segments(engine, args, src, segments, out) -> int:
             if depth_stabilizer is not None:
                 depth_stabilizer.reset()
             dec = _decode_proc(src, seg_start, seg_end - seg_start, proc_w, proc_h)
-            count = _pump_segment(
-                dec,
-                enc,
-                engine,
-                renderer,
-                proc_w,
-                proc_h,
-                started=started,
-                progress_offset=total,
-                total_frames=total_expected,
-                depth_stabilizer=depth_stabilizer,
-            )
+            try:
+                count = _pump_segment(dec, enc, engine, renderer, proc_w, proc_h, started,
+                                      progress_offset=total, total_frames=total_expected,
+                                      depth_stabilizer=depth_stabilizer)
+            finally:
+                dec.stdout.close()
+                error = dec.stderr.read().decode("utf-8", "replace")
+                dec.wait()
+            if dec.returncode or not count:
+                raise RuntimeError(f"Segment {seg_start:g}-{seg_end:g} decode failed: {error[-400:]}")
             total += count
-            dec.wait()
+            audio_parts.append((seg_start, seg_end - seg_start, count / fps))
+    except BaseException:
+        enc.kill()
+        enc.wait()
+        discard_pending_output(pending)
+        raise
     finally:
+        if isinstance(renderer, PlayerStereo):
+            renderer.close()
         if enc.stdin:
             try:
                 enc.stdin.close()
@@ -635,6 +556,16 @@ def _run_segments(engine, args, src, segments, out) -> int:
     if total <= 0 or enc.returncode not in (0, None):
         discard_pending_output(pending)
         return 1
+    if with_audio:
+        video = pending
+        pending = pending_output_path(video)
+        try:
+            mux_segment_audio(src, video, pending, audio_parts)
+        except BaseException:
+            discard_pending_output(pending)
+            raise
+        finally:
+            discard_pending_output(video)
     if not publish_pending_output(pending, out):
         log(f"could not rename {pending.name} to {out.name}")
         discard_pending_output(pending)
@@ -660,33 +591,41 @@ def _pump_segment(
     """Single-segment compute loop that writes into a shared (already open)
     encoder; the encoder/decoder lifecycle is managed by the caller."""
     frame_bytes = proc_w * proc_h * 3
-    count = 0
-    while True:
+    def read_depth():
         raw = dec.stdout.read(frame_bytes)
-        if not raw or len(raw) < frame_bytes:
-            break
+        if not raw:
+            return None
+        if len(raw) != frame_bytes:
+            raise RuntimeError("Decoder returned an incomplete RGB frame")
         frame = np.frombuffer(raw, dtype=np.uint8).reshape(proc_h, proc_w, 3)
+        if isinstance(renderer, PlayerStereo):
+            return frame, renderer.prepare(frame)
         depth = engine.predict_batch([frame], upscale=False)[0]
         if depth_stabilizer is not None:
             depth = depth_stabilizer.stabilize(frame, depth)
-        sbs = _render_depth_item(renderer, frame, depth, depth_stabilizer)
-        try:
-            enc.stdin.write(np.ascontiguousarray(sbs).tobytes())
-        except (BrokenPipeError, OSError):
-            break
-        count += 1
-        if started is not None and (progress_offset + count) % 64 == 0:
-            log(f"  {_progress_message(progress_offset + count, total_frames, started)}")
+        return frame, depth
+
+    count = 0
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="2dvr-depth") as worker:
+        future = worker.submit(read_depth)
+        while (item := future.result()) is not None:
+            frame, depth = item
+            future = worker.submit(read_depth)
+            sbs = _render_depth_item(renderer, frame, depth, depth_stabilizer)
+            enc.stdin.write(np.ascontiguousarray(sbs))
+            count += 1
+            if started is not None and (progress_offset + count) % 64 == 0:
+                log(f"  {_progress_message(progress_offset + count, total_frames, started)}")
     return count
 
 
 def _add_common_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--model", choices=["small", "base", "small_hd", "base_hd", "large_hd"], default="base")
+    p.add_argument("--model", choices=[*VIDEO_MODELS, "small", "base", "small_hd", "base_hd", "large_hd"], default=OFFLINE_DEFAULT)
     p.add_argument("--projection", choices=sorted(render.PROJECTIONS), default=render.DEFAULT_PROJECTION)
-    p.add_argument("--hole-fill", dest="hole_fill", choices=sorted(render.HOLE_FILL_MODES),
-                   default=render.DEFAULT_HOLE_FILL_MODE)
+    p.add_argument("--hole-fill", dest="hole_fill", choices=sorted(render.HOLE_FILL_MODES | set(FILL_MODES)),
+                   default=LAYERED, help="stretch or layered (player). Legacy DA3 modes are also accepted")
     p.add_argument("--eye-distance", dest="eye_distance", type=float, default=render.DEFAULT_EYE_DISTANCE_MM)
-    p.add_argument("--strength", type=float, default=render.DEFAULT_STRENGTH,
+    p.add_argument("--strength", type=float, default=0.5,
                    help="3D strength multiplier; 1.0 matches the default 65mm baseline")
     p.add_argument("--flat-fov", dest="flat_fov", type=float, default=render.DEFAULT_FLAT_FOV_DEG)
     p.add_argument("--max-side", dest="max_side", type=int, default=DEFAULT_MAX_SIDE,
@@ -697,119 +636,151 @@ def _add_common_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--provider", default="trt", choices=["trt", "cuda", "cpu"],
                    help="trt = TensorRT fp16 (fastest, builds a cached engine on first run)")
     p.add_argument("--gpu-render", dest="gpu_render", default="auto", choices=["auto", "on", "off"],
-                   help="cupy GPU stereo render for flat3d+inverse_warp (auto = use if available)")
+                   help="CUDA acceleration for stretch; layered fill uses desktop OpenGL")
     p.add_argument("--pipeline", default="auto", choices=["auto", "pynv", "ffmpeg"],
-                   help="auto/pynv = GPU-resident NVDEC->NVENC (flat3d+inverse_warp); ffmpeg = CPU pipe")
+                   help="auto/pynv = NVDEC/NVENC at native size; ffmpeg = piped RGB frames")
     p.add_argument("--depth-stabilizer", dest="depth_stabilizer", choices=sorted(DEPTH_STABILIZERS),
                    default=DEPTH_STABILIZER_DEFAULT,
-                   help="default = built-in 2DVR temporal stabilizer; nvds = NVDS ONNX model (16:9 only)")
+                   help="default = player scene lock for stretch/layered; nvds is for legacy DA3 rendering")
     p.add_argument("--nvds-res", dest="nvds_res", default=None,
                    help="NVDS internal resolution tier: 512x288 (default, faster) or 672x384 "
                         "(higher quality). Only used with --depth-stabilizer nvds.")
-    p.add_argument("--temporal-norm", dest="temporal_norm", action=argparse.BooleanOptionalAction,
+    legacy = p.add_argument_group("Temporal controls for legacy DA3 renderers only")
+    legacy.add_argument("--temporal-norm", dest="temporal_norm", action=argparse.BooleanOptionalAction,
                    default=render.DEFAULT_TEMPORAL_NORM,
                    help="smooth per-frame depth percentile normalization across the clip")
-    p.add_argument("--temporal-norm-alpha", dest="temporal_norm_alpha", type=float,
+    legacy.add_argument("--temporal-norm-alpha", dest="temporal_norm_alpha", type=float,
                    default=render.DEFAULT_TEMPORAL_NORM_ALPHA,
                    help="EMA alpha for temporal normalization; lower is steadier")
-    p.add_argument("--temporal-norm-reset", dest="temporal_norm_reset", type=float,
+    legacy.add_argument("--temporal-norm-reset", dest="temporal_norm_reset", type=float,
                    default=render.DEFAULT_TEMPORAL_NORM_RESET,
                    help="reset temporal normalization when raw percentile band jumps by this many previous spans")
-    p.add_argument("--temporal-depth", dest="temporal_depth", action=argparse.BooleanOptionalAction,
+    legacy.add_argument("--temporal-depth", dest="temporal_depth", action=argparse.BooleanOptionalAction,
                    default=render.DEFAULT_TEMPORAL_DEPTH,
                    help="stabilize the normalized near/disparity map across frames")
-    p.add_argument("--temporal-depth-mode", dest="temporal_depth_mode", choices=sorted(render.TEMPORAL_DEPTH_MODES),
+    legacy.add_argument("--temporal-depth-mode", dest="temporal_depth_mode", choices=sorted(render.TEMPORAL_DEPTH_MODES),
                    default=(
                        render.DEFAULT_TEMPORAL_DEPTH_MODE
                        if render.DEFAULT_TEMPORAL_DEPTH
                        else render.TEMPORAL_DEPTH_EMA
                    ),
                    help="off/ema/flow; flow motion-compensates the previous near map before blending")
-    p.add_argument("--temporal-depth-alpha", dest="temporal_depth_alpha", type=float,
+    legacy.add_argument("--temporal-depth-alpha", dest="temporal_depth_alpha", type=float,
                    default=render.DEFAULT_TEMPORAL_DEPTH_ALPHA,
                    help="EMA alpha for --temporal-depth; higher follows motion faster")
-    p.add_argument("--temporal-flow-diff", dest="temporal_flow_diff", type=float,
+    legacy.add_argument("--temporal-flow-diff", dest="temporal_flow_diff", type=float,
                    default=render.DEFAULT_TEMPORAL_FLOW_DIFF,
                    help="flow mode: reject previous pixels when aligned luma difference exceeds this value; 0 disables")
-    p.add_argument("--temporal-flow-consistency", dest="temporal_flow_consistency", type=float,
+    legacy.add_argument("--temporal-flow-consistency", dest="temporal_flow_consistency", type=float,
                    default=render.DEFAULT_TEMPORAL_FLOW_CONSISTENCY,
                    help="flow mode: optional forward/backward flow consistency threshold; 0 disables")
-    p.add_argument("--temporal-flow-motion-gate", dest="temporal_flow_motion_gate", type=float,
+    legacy.add_argument("--temporal-flow-motion-gate", dest="temporal_flow_motion_gate", type=float,
                    default=render.DEFAULT_TEMPORAL_FLOW_MOTION_GATE,
                    help="flow mode: raise current-frame weight for very large motion; 0 disables")
-    p.add_argument("--temporal-affine", dest="temporal_affine", action=argparse.BooleanOptionalAction,
+    legacy.add_argument("--temporal-affine", dest="temporal_affine", action=argparse.BooleanOptionalAction,
                    default=render.DEFAULT_TEMPORAL_AFFINE,
                    help="match current near-map global scale/bias to the previous stable near map")
-    p.add_argument("--temporal-affine-max-scale", dest="temporal_affine_max_scale", type=float,
+    legacy.add_argument("--temporal-affine-max-scale", dest="temporal_affine_max_scale", type=float,
                    default=render.DEFAULT_TEMPORAL_AFFINE_MAX_SCALE,
                    help="maximum per-frame near-map scale correction, as +/- fraction around 1.0")
-    p.add_argument("--temporal-affine-max-bias", dest="temporal_affine_max_bias", type=float,
+    legacy.add_argument("--temporal-affine-max-bias", dest="temporal_affine_max_bias", type=float,
                    default=render.DEFAULT_TEMPORAL_AFFINE_MAX_BIAS,
                    help="maximum per-frame near-map bias correction")
-    p.add_argument("--temporal-static-deadband-px", dest="temporal_static_deadband_px", type=float,
+    legacy.add_argument("--temporal-static-deadband-px", dest="temporal_static_deadband_px", type=float,
                    default=render.DEFAULT_TEMPORAL_STATIC_DEADBAND_PX,
                    help="static-region disparity changes below this many output pixels are locked")
-    p.add_argument("--temporal-static-max-step-px", dest="temporal_static_max_step_px", type=float,
+    legacy.add_argument("--temporal-static-max-step-px", dest="temporal_static_max_step_px", type=float,
                    default=render.DEFAULT_TEMPORAL_STATIC_MAX_STEP_PX,
                    help="static-region max disparity change per frame in output pixels")
-    p.add_argument("--temporal-motion-max-step-px", dest="temporal_motion_max_step_px", type=float,
+    legacy.add_argument("--temporal-motion-max-step-px", dest="temporal_motion_max_step_px", type=float,
                    default=render.DEFAULT_TEMPORAL_MOTION_MAX_STEP_PX,
                    help="changed-region max disparity change per frame in output pixels; 0 disables")
-    p.add_argument("--temporal-window", dest="temporal_window", type=int,
-                   default=render.DEFAULT_TEMPORAL_WINDOW,
-                   help="offline symmetric temporal window radius (0 disables; replaces the "
-                        "causal stabilizer with a lag-free base median over 2r+1 frames)")
-    p.add_argument("--skip-existing", dest="skip_existing", action="store_true")
+    p.add_argument("--temporal-window", type=int, choices=(0,), default=0,
+                   help="legacy option, only 0 is supported. Stretch and layered use player scene lock")
+    p.add_argument("--skip-existing", dest="skip_existing", action="store_true",
+                   help="reuse output only if the source and conversion settings match its .2dvr.json")
+
+
+def _prepare_video_model(provider: str, model: str):
+    """Report long driver JIT and TensorRT initialization without guessing an ETA."""
+    start = time.perf_counter()
+    done = threading.Event()
+
+    def heartbeat():
+        while not done.wait(15):
+            log(f"preparing {model} ({provider}), elapsed {time.perf_counter() - start:.0f}s")
+
+    log(f"loading {model} ({provider}), first-run GPU compilation can take several minutes")
+    worker = threading.Thread(target=heartbeat, name="depth-progress", daemon=True)
+    worker.start()
+    try:
+        return session_for(provider, model)
+    finally:
+        done.set()
+        worker.join()
 
 
 def _build_trt(model: str, include_nvds: bool = False) -> int:
-    """Pre-build the DA3 TensorRT fp16 engine cache by running one inference per
-    variant. ORT's TensorRT EP compiles + caches the engine on first run
-    (~3-15s); doing it here means the first real conversion is instant."""
+    """Warm the selected graph and verify the actual EP and per-preset cache."""
     from offline.da3_depth import DA3_PRESETS, default_model_path
 
+    if getattr(sys, "frozen", False):
+        from utils.tensorrt_runtime_libs import check_tensorrt_runtime_libs
+        libs = check_tensorrt_runtime_libs()
+        if not libs.ready:
+            log(f"build-trt: missing runtime: {', '.join(libs.missing)}")
+            return 1
+
     variants = list(DA3_PRESETS) if model in {"both", "all"} else [model]
-    dummy = (np.random.rand(720, 1280, 3) * 255).astype(np.uint8)
     rc = 0
+    built = 0
     for variant in variants:
-        if not default_model_path(variant).exists():
+        if variant not in VIDEO_MODELS and not default_model_path(variant).is_file():
             log(f"build-trt: {variant} onnx not found, skipping")
             continue
-        log(f"build-trt: building TensorRT engine for DA3 {variant} (first time is slow)...")
-        t0 = time.time()
+        log(f"build-trt: building TensorRT engine for {variant} (first time is slow)...")
+        t0 = time.perf_counter()
         try:
-            engine = Da3DepthEngine(variant=variant, provider="trt")
-            engine.predict_batch([dummy], upscale=False)
-            log(f"build-trt: {variant} ready on {engine.providers[0]} in {time.time() - t0:.1f}s")
+            if variant in VIDEO_MODELS:
+                # session_for runs a full-size inference on first load.
+                engine = _prepare_video_model("trt", variant)
+            else:
+                engine = Da3DepthEngine(variant=variant, provider="trt")
+                engine.predict_batch([np.zeros((720, 1280, 3), np.uint8)], upscale=False)
+            require_trt_engine(variant, engine.providers)
+            built += 1
+            log(f"build-trt: {variant} ready on {engine.providers[0]} in {time.perf_counter() - t0:.1f}s")
         except Exception as exc:
-            log(f"DA3 TensorRT auto-build failed for {variant}: {type(exc).__name__}: {exc}")
+            log(f"build-trt: {variant} failed: {type(exc).__name__}: {exc}")
             rc = 1
+    if not built:
+        log("build-trt: no TensorRT engine verified")
+        return 1
     if include_nvds:
         log("build-trt: NVDS TensorRT cache is disabled; this ONNX falls back to CUDA EP.")
-        t0 = time.time()
+        t0 = time.perf_counter()
         try:
             from offline.nvds_stabilizer import warmup
 
             stabilizer = warmup(provider="cuda")
+            sessions = ((stabilizer.backbone_session, stabilizer.head_session)
+                        if stabilizer.split else (stabilizer.session,))
+            for session in sessions:
+                providers = session.get_providers()
+                if not providers or providers[0] != "CUDAExecutionProvider":
+                    raise RuntimeError(f"NVDS requires CUDAExecutionProvider, got {providers}")
             log(
-                f"build-trt: NVDS CUDA warmup ready on {stabilizer.providers[0]} "
-                f"in {time.time() - t0:.1f}s; {stabilizer.fps_summary()}"
+                f"build-trt: NVDS CUDA warmup ready in {time.perf_counter() - t0:.1f}s; "
+                f"{stabilizer.fps_summary()}"
             )
         except Exception as exc:
-            log(f"NVDS TensorRT auto-build failed: {type(exc).__name__}: {exc}")
+            log(f"build-trt: NVDS CUDA warmup failed: {type(exc).__name__}: {exc}")
             rc = 1
     return rc
 
 
-def _ensure_trt_cache(model: str, provider: str) -> int:
-    if provider != "trt" or trt_engine_cached(model):
-        return 0
-    log(f"DA3 TensorRT engine cache missing for {model}; building before conversion...")
-    return _build_trt(model)
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Offline 2D->VR/3D converter (DA3 depth)")
+    parser = argparse.ArgumentParser(description="Offline 2D->VR/3D converter")
     sub = parser.add_subparsers(dest="command", required=True)
 
     single = sub.add_parser("single", help="convert one video")
@@ -825,15 +796,29 @@ def main(argv: list[str] | None = None) -> int:
     batch.add_argument("--recursive", action=argparse.BooleanOptionalAction, default=True)
     _add_common_args(batch)
 
-    buildtrt = sub.add_parser("build-trt", help="pre-build the DA3 TensorRT engine cache")
-    buildtrt.add_argument("--model", choices=["small", "base", "small_hd", "base_hd", "large_hd", "both"], default="both")
+    buildtrt = sub.add_parser("build-trt", help="pre-build the video depth TensorRT engine cache")
+    buildtrt.add_argument("--model", choices=[*VIDEO_MODELS, "small", "base", "small_hd", "base_hd", "large_hd", "both"], default=config.TWO_DVR_MODEL)
     buildtrt.add_argument("--include-nvds", action="store_true",
-                          help="also pre-build the NVDS TensorRT cache if the 672x384 ONNX exists")
+                          help="also warm the optional NVDS stabilizer using CUDA")
 
     dl = sub.add_parser("download", help="download DA3 ONNX model(s) from Hugging Face")
     dl.add_argument("--model", choices=["small", "base", "small_hd", "base_hd", "large_hd", "both"], default="both")
 
     args = parser.parse_args(argv)
+    if args.command in {"single", "batch"} and args.hole_fill in FILL_MODES:
+        # Preserve legacy DA3 flags on their original renderers. Never silently
+        # accept them on the scene-lock pipeline, even with --option=value.
+        for arg in (sys.argv[1:] if argv is None else argv):
+            option = arg.partition("=")[0]
+            if option.startswith(("--temporal-", "--no-temporal-")) and option != "--temporal-window":
+                parser.error(f"{option} is for legacy DA3 renderers. {args.hole_fill} uses player scene lock")
+        if not all(np.isfinite(v) for v in (args.strength, args.eye_distance, args.flat_fov)):
+            parser.error("strength, eye distance and field of view must be finite")
+    if args.command == "single":
+        if any(not np.isfinite(t) or t < 0 for t in (args.start, args.duration)):
+            parser.error("--start and --duration must be finite non-negative times")
+        if args.segment and (args.start or args.duration):
+            parser.error("--segment cannot be combined with --start or --duration")
 
     if args.command == "download":
         from offline.da3_depth import DA3_PRESETS, download_model
@@ -847,27 +832,39 @@ def main(argv: list[str] | None = None) -> int:
                 rc = 1
         return rc
 
+    from utils.gpu_runtime_cache import configure_gpu_runtime_cache
+    configure_gpu_runtime_cache()
+
     if args.command == "build-trt":
-        if args.model != "both" and not ensure_model_available(args.model, log=log):
+        if args.model not in VIDEO_MODELS and args.model != "both" and not ensure_model_available(args.model, log=log):
             return 2
         if bool(getattr(args, "include_nvds", False)):
             return _build_trt(args.model, include_nvds=True)
         return _build_trt(args.model)
 
-    if not ensure_model_available(args.model, log=log):
-        log(f"DA3 model {args.model} unavailable and download failed; aborting.")
-        return 2
-    rc = _ensure_trt_cache(args.model, args.provider)
-    if rc != 0:
-        return rc
-    engine = Da3DepthEngine(variant=args.model, provider=args.provider)
+    if args.hole_fill in FILL_MODES and args.depth_stabilizer == DEPTH_STABILIZER_NVDS:
+        parser.error("stretch and layered use the player's scene-lock stabilizer")
+    if args.model in VIDEO_MODELS and args.hole_fill not in FILL_MODES:
+        parser.error("Thru3D and ZipDepth support --hole-fill stretch or layered")
+
+    # A no-op batch or missing input should never pay for GPU initialization.
+    @cache
+    def get_engine():
+        if args.model in VIDEO_MODELS:
+            return _prepare_video_model(args.provider, args.model)
+        if not ensure_model_available(args.model, log=log):
+            return None
+        engine = Da3DepthEngine(variant=args.model, provider=args.provider)
+        if args.hole_fill in FILL_MODES:
+            return VideoModel(engine.session, args.model, (engine.size, engine.size))
+        return engine
 
     if args.command == "single":
         src = Path(args.video)
         if not src.is_file():
             log(f"input not found: {src}")
             return 2
-        return _run_one(engine, args, src)
+        return _run_one(get_engine, args, src)
 
     root = Path(args.directory)
     if not root.is_dir():
@@ -885,7 +882,10 @@ def main(argv: list[str] | None = None) -> int:
     rc = 0
     for index, src in enumerate(files, 1):
         log(f"[{index}/{len(files)}] {src.name}")
-        rc |= _run_one(engine, args, src)
+        result = _run_one(get_engine, args, src)
+        if result == 2:
+            return result
+        rc |= result
     return rc
 
 

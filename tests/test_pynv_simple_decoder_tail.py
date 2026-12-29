@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from pipeline.pynv_io import PyNvSimpleDecoder
 
@@ -29,6 +32,33 @@ def _make(n: int) -> tuple[PyNvSimpleDecoder, _FakeDecoder]:
 
 
 class PyNvSimpleDecoderTailTest(unittest.TestCase):
+    def test_capped_stereo_seek_reads_sequentially_across_gops(self):
+        from pipeline import pynv_stream
+        from utils.video_metadata import VideoTimingMetadata
+        from threading import Event
+
+        info = SimpleNamespace(width=1280, height=720, fps=60000/1001)
+        meta = SimpleNamespace(codec=SimpleNamespace(bit_depth=10),
+                               timing=VideoTimingMetadata(is_cfr=True, source_fps=info.fps))
+        cancel = Event()
+        matter = Mock()
+        matter.pynv_scaled_size.return_value = (1280, 720)
+        with (patch.dict("sys.modules", {"PyNvVideoCodec": Mock()}),
+              patch.object(pynv_stream.config, "PASSTHROUGH_PYNV_DECODER", "simple"),
+              patch.object(pynv_stream, "PyNvSimpleDecoder") as simple,
+              patch.object(pynv_stream, "PyNvThreadedSerialDecoder") as serial,
+              patch.object(pynv_stream, "make_frame_stage", return_value=None),
+              patch.object(pynv_stream, "find_subtitle_for_video", return_value=None)):
+            simple.return_value.info = info
+            simple.return_value.__len__.return_value = 120
+            serial.side_effect = lambda *a, **kw: (cancel.set(), Mock())[1]
+            frames = pynv_stream.iter_pynv_passthrough_annexb_frames(
+                Path("clip.mp4"), start_sec=1, frame_count=30, matter=matter, metadata=meta,
+                output_mode="two_dvr", max_fps=30, cancel=cancel)
+            self.assertEqual(list(frames), [])
+            self.assertEqual(serial.call_args.kwargs["start_frame"], 60)
+            simple.return_value.stop.assert_called_once()
+
     def _run(self, dec: PyNvSimpleDecoder, indices: list[int]) -> None:
         from unittest.mock import patch
 

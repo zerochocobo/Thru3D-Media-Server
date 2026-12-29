@@ -10,6 +10,7 @@ client-specific A/B tests.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import socket
@@ -18,6 +19,8 @@ from pathlib import Path
 from uuid import NAMESPACE_DNS, uuid5
 
 from media_library import safe_resolve_path
+from utils.player_models import live_model
+from utils.realtime_matte import SELF_TRAINED, selected_matte
 
 ROOT = safe_resolve_path(Path(sys.executable)).parent if getattr(sys, "frozen", False) else Path(__file__).parent.absolute()
 
@@ -418,8 +421,8 @@ PASSTHROUGH_LIVE_DEFAULT_PROFILE = _env("PASSTHROUGH_LIVE_DEFAULT_PROFILE", "vlc
 
 # ---- Matting and startup warmup ----
 # PT_MODEL_PATH:
-#   ONNX matting model path. Realtime defaults to RVM MobileNetV3 FP32 while
-#   investigating FP16 alpha stability on some 2D sources.
+#   Standard RVM and offline model path. Explicit custom paths take precedence
+#   over the server default unless PT_REALTIME_MATTE also selects a tier.
 MODEL_PATH: Path = safe_resolve_path(Path(_env("MODEL_PATH", ROOT / "models" / "rvm_mobilenetv3_fp32.onnx")))
 
 # PT_MATTING_DEVICE:
@@ -487,6 +490,9 @@ RVM_SCENE_REF_EMA = float(_env("RVM_SCENE_REF_EMA", 0.95))
 #   the first frame. Scene-cut resets mid-stream are not primed: the stall
 #   would land on a realtime stream. 0 disables.
 RVM_START_PRIME_FRAMES = max(0, int(_env("RVM_START_PRIME_FRAMES", 16)))
+
+# Causal stabilization for offline single-frame T768 only.
+T768_STABILIZE = _env("T768_STABILIZE", "1") == "1"
 
 # PT_RVM_ALPHA_SMOOTH:
 #   1 enables temporal EMA smoothing on RVM alpha output. Default off globally;
@@ -714,17 +720,9 @@ if ALPHA_SRC_FIT not in {"fit", "crop"}:
 #   only for a source that letterboxes its circle.
 ALPHA_SRC_RADIUS_SCALE = max(0.1, min(2.0, float(_env("ALPHA_SRC_RADIUS_SCALE", 1.0))))
 
-# PT_TWO_DVR_MODEL:
-#   DA3 depth model preset for 2D->3D: base/small (518) or base_hd/small_hd (1036).
-TWO_DVR_MODEL = _env("TWO_DVR_MODEL", "base").strip().lower()
-if TWO_DVR_MODEL not in {"small", "base", "small_hd", "base_hd"}:
-    TWO_DVR_MODEL = "base"
-
-# PT_TWO_DVR_HOLE_FILL:
-#   Stereo hole-fill mode used by realtime 2D->3D flat SBS output.
-TWO_DVR_HOLE_FILL = _env("TWO_DVR_HOLE_FILL", "soft_shift").strip().lower()
-if TWO_DVR_HOLE_FILL not in {"inverse_warp", "soft_shift"}:
-    TWO_DVR_HOLE_FILL = "soft_shift"
+# Live playback and seek chunks always use the player's video profile and edge stretching.
+TWO_DVR_MODEL = live_model(_env("TWO_DVR_MODEL", ""))
+TWO_DVR_HOLE_FILL = "stretch"
 
 # PT_TWO_DVR_EYE_DISTANCE_MM:
 #   Backward-compatible base eye distance for realtime 2D->3D live output.
@@ -732,9 +730,8 @@ if TWO_DVR_HOLE_FILL not in {"inverse_warp", "soft_shift"}:
 TWO_DVR_EYE_DISTANCE_MM = max(1.0, float(_env("TWO_DVR_EYE_DISTANCE_MM", 65.0)))
 
 # PT_TWO_DVR_STRENGTH:
-#   User-facing 3D strength multiplier. 1.0 matches the default 65mm baseline;
-#   render code still clamps final pixel disparity per output width.
-TWO_DVR_STRENGTH = max(0.1, min(3.0, float(_env("TWO_DVR_STRENGTH", 1.0))))
+#   Player video scale: 50% by default, boosted up to 250%.
+TWO_DVR_STRENGTH = max(0.1, min(2.5, float(_env("TWO_DVR_STRENGTH", 0.5))))
 
 # PT_TWO_DVR_BITRATE_MULT_3D / _VR:
 #   Cap the 2D->3D output bitrate at this multiple of the SOURCE video bitrate.
@@ -898,6 +895,40 @@ ONNX_PROVIDERS: list[str] = _env(
     "ONNX_PROVIDERS",
     "CUDAExecutionProvider,CPUExecutionProvider",
 ).split(",")
+
+def configure_realtime_matte() -> None:
+    """Select once at server startup, before importing pipeline.matting."""
+    global MODEL_PATH, MATTING_MODEL_KIND, MATTING_INPUT_SIZE, MATTING_SQUARE
+    global RVM_DOWNSAMPLE_RATIO, RVM_START_PRIME_FRAMES, RVM_SCENE_RESET
+    custom = _env("MODEL_PATH", "") or _env("MATTING_MODEL_KIND", "")
+    tier = selected_matte(_env("REALTIME_MATTE", "rvm" if custom else None))
+    if tier == "rvm":
+        return
+    filename, MATTING_INPUT_SIZE = SELF_TRAINED[tier]
+    MODEL_PATH = safe_resolve_path(ROOT / "models" / filename)
+    MATTING_MODEL_KIND = "rvm"
+    MATTING_SQUARE = True
+    RVM_DOWNSAMPLE_RATIO = 1.0
+    RVM_START_PRIME_FRAMES = 0
+    RVM_SCENE_RESET = True
+
+
+def configure_offline_matte(model: str | None) -> None:
+    """Apply graph-specific settings before workers import pipeline.matting."""
+    global RVM_SCENE_RESET, RVM_ALPHA_SMOOTH, MATTING_INPUT_SIZE, MATTING_SQUARE
+    global RVM_DOWNSAMPLE_RATIO, RVM_START_PRIME_FRAMES, MATTING_MODEL_KIND
+    RVM_SCENE_RESET = True
+    filename, size = SELF_TRAINED["t768"]
+    if not model or Path(model).name != filename:
+        RVM_ALPHA_SMOOTH = True
+        return
+    MATTING_MODEL_KIND = "rvm"
+    MATTING_INPUT_SIZE = size
+    MATTING_SQUARE = True
+    RVM_DOWNSAMPLE_RATIO = 1.0
+    RVM_START_PRIME_FRAMES = 0
+    RVM_ALPHA_SMOOTH = False
+
 
 # PT_ONNX_TRT_ENGINE_CACHE_ENABLE / PATH:
 #   Optional TensorRT EP settings when PT_ONNX_PROVIDERS includes
@@ -1911,12 +1942,7 @@ if PASSTHROUGH_SEEK_CONTAINER not in {"mpegts", "mp4"}:
 # PT_PASSTHROUGH_SEEK_VMP4:
 #   Direct `/passthrough_seek` VMP4 rework switch. When enabled, the seek route
 #   advertises a source-size, source-duration MP4 resource and emits VMP4
-#   diagnostics. The current guarded phase serves an already-generated full
-#   duration faststart passthrough MP4 cache beside the source when one is
-#   available, with valid MP4 free-box padding up to the source file size.
-#   Missing, oversized, non-faststart, or duration-mismatched caches fail
-#   explicitly. Default 1 lets GUI service startup exercise this path directly;
-#   set it to 0 to return to the older seek experiment.
+#   diagnostics. The default frame backend encodes on demand in memory.
 PASSTHROUGH_SEEK_VMP4 = _env("PASSTHROUGH_SEEK_VMP4", "1") == "1"
 
 # PT_PASSTHROUGH_SEEK_VMP4_BACKEND:
@@ -1924,7 +1950,7 @@ PASSTHROUGH_SEEK_VMP4 = _env("PASSTHROUGH_SEEK_VMP4", "1") == "1"
 #     cache_file  - serve a full-duration faststart MP4 cache beside the source.
 #     slot        - one-sample-per-GOP slot layout (plays ~1fps; superseded).
 #     slot_frames - frame-level layout: one MP4 sample per frame at 1/fps stts,
-#                   fixed per-frame budget + filler, real fps. Default.
+#                   fixed per-frame budget + filler, bounded RAM only. Default.
 #   Set cache_file explicitly to return to the validated full-cache fallback.
 PASSTHROUGH_SEEK_VMP4_BACKEND = _env("PASSTHROUGH_SEEK_VMP4_BACKEND", "slot_frames").strip().lower().replace("-", "_")
 if PASSTHROUGH_SEEK_VMP4_BACKEND not in {"cache_file", "slot", "slot_frames"}:
@@ -2212,15 +2238,9 @@ PASSTHROUGH_SEEK_VMP4_FRAMES_IDR_WEIGHT = min(
 )
 
 # PT_PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_ACTIVE:
-#   How many background encode runs may exist across ALL titles at once. A run
-#   encodes forward to the end of its title and only ever stopped when the SAME
-#   title was repositioned, so switching videos left the previous one encoding
-#   something nobody was watching - two of those filled the Matter pool
-#   (PT_MAX_CONCURRENT) and the next title could never start, waited out its
-#   30s and returned 503: a black screen on the first segment. Only one playback
-#   position is being served at a time, so the default is 1; raise it only if
-#   several clients really do watch different titles at once, and remember the
-#   pool has to have a Matter for each.
+#   Maximum frame windows across all titles, including recently completed runs.
+#   Each holds up to 128 MiB of HEVC payloads. Active encoders also require a
+#   Matter from the PT_MAX_CONCURRENT pool.
 PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_ACTIVE = max(
     1, int(_env("PASSTHROUGH_SEEK_VMP4_FRAMES_MAX_ACTIVE", 1))
 )
@@ -2334,10 +2354,8 @@ PASSTHROUGH_SEEK_VMP4_FRAMES_PROBE_BYTES = max(
 )
 
 # PT_PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT:
-#   Seconds a slot_frames request waits for the requested GOP to build before
-#   returning 503. A 60-frame 4K/8K-alpha GOP can take many seconds to encode, so
-#   this is much larger than the slot-backend wait; too small makes every first
-#   request 503 even though the build is in progress.
+#   Seconds to wait for the opening sample during startup and for the next
+#   sample in a chunked response. Cold encoder initialization can take seconds.
 PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT = max(
     1.0, float(_env("PASSTHROUGH_SEEK_VMP4_FRAMES_READY_WAIT", "30.0"))
 )
@@ -2537,5 +2555,9 @@ DECODE_PIX_FMT = _env("DECODE_PIX_FMT", "nv12").lower()
 
 # Ensure default local folders exist for direct developer runs.
 for _video_dir in VIDEO_DIRS:
-    _video_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _video_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # A configured drive may be offline. Keep its label for when it reconnects.
+        logging.getLogger(__name__).warning("Media directory unavailable (%s): %s", type(exc).__name__, _video_dir)
 (ROOT / "models").mkdir(parents=True, exist_ok=True)

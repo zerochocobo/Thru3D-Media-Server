@@ -30,6 +30,8 @@ def effect_settings(mode: str, path: Path) -> dict:
               if k.startswith(prefixes) and (v is None or isinstance(v, (str, int, float, bool, tuple)))}
     values["COMPOSITE_BG_RGB"] = config.COMPOSITE_BG_RGB
     snapshot = {"config": values}
+    if mode == "two_dvr":
+        snapshot["stereo_pipeline"] = 2  # Sequential capped seeks and GPU steady edges.
     if mode in {"green", "alpha"}:
         # Keep the version in the snapshot for the GPU table cache; the digest
         # below ignores it so returning to identical settings reuses frames.
@@ -39,6 +41,7 @@ def effect_settings(mode: str, path: Path) -> dict:
     subtitle = find_subtitle_for_video(path)
     if subtitle is not None:
         st = subtitle.stat()
+        snapshot["subtitle_projection"] = 2
         snapshot["subtitle"] = (str(subtitle), st.st_size, st.st_mtime_ns)
     return snapshot
 
@@ -64,14 +67,14 @@ def iter_stage_frames(stage, frames):
 
 
 class _RgbStage:
-    def __init__(self, width: int, height: int, *, output_width: int | None = None, settings=None):
+    def __init__(self, width: int, height: int, *, output_width: int | None = None, output_height: int | None = None, settings=None):
         import cupy as cp
         from offline.two_dvr_pynv import _NV12_RGB_KERNELS
 
         self.cp = cp
         self.config = stage_config(settings)
         self.width, self.height = width, height
-        self.out_w, self.out_h = output_width or width, height
+        self.out_w, self.out_h = output_width or width, output_height or height
         module = cp.RawModule(code=_NV12_RGB_KERNELS)
         self.module = module
         self.to_rgb = module.get_function("nv12_to_rgb")
@@ -79,8 +82,8 @@ class _RgbStage:
         self.to_nv12 = module.get_function("rgb_to_nv12")
         self.block = (16, 16, 1)
         self.grid = ((width + 15) // 16, (height + 15) // 16, 1)
-        self.out_grid = ((self.out_w + 15) // 16, (height + 15) // 16, 1)
-        self.ring = [cp.empty((height * 3 // 2, self.out_w), cp.uint8)
+        self.out_grid = ((self.out_w + 15) // 16, (self.out_h + 15) // 16, 1)
+        self.ring = [cp.empty((self.out_h * 3 // 2, self.out_w), cp.uint8)
                      for _ in range(max(2, int(config.PASSTHROUGH_NV12_RING_SLOTS)))]
 
     @property
@@ -139,64 +142,24 @@ class FaceBeautyStage(_RgbStage):
 
 class TwoDvrStage(_RgbStage):
     def __init__(self, width, height, *, settings=None, logger=None):
-        from offline.da3_depth import ensure_model_available, warmup_depth_engine
-        from offline.two_dvr import _ensure_trt_cache
-        from offline.two_dvr_gpu import GpuStereoRenderer
-        from offline.two_dvr_pynv import _letterbox_box
-        from offline.two_dvr_render import DEFAULT_FLAT_FOV_DEG, PROJECTION_FLAT_3D, effective_eye_distance_mm
-        from utils.scene_detection import SceneCutDetector
+        from offline.player_depth import session_for
+        from offline.player_stereo import PlayerStereo
 
         if width > 4096:
             raise RuntimeError("2D->3D source width exceeds 4096px")
         super().__init__(width, height, output_width=width * 2, settings=settings)
-        emit = logger.info if logger else print
-        model = self.config.TWO_DVR_MODEL
-        if not ensure_model_available(model, log=emit):
-            raise RuntimeError(f"DA3 model {model} unavailable")
-        _ensure_trt_cache(model, "trt")
-        self.engine = warmup_depth_engine(variant=model, provider="trt", log=emit)
-        if not self.engine.folded:
-            raise RuntimeError("2D->3D requires folded-preprocess DA3 model")
-        names = ("temporal_norm", "temporal_norm_alpha", "temporal_norm_reset", "temporal_depth",
-                 "temporal_depth_mode", "temporal_depth_alpha", "temporal_flow_diff", "temporal_flow_consistency",
-                 "temporal_flow_motion_gate", "temporal_affine", "temporal_affine_max_scale", "temporal_affine_max_bias",
-                 "temporal_static_deadband_px", "temporal_static_max_step_px", "temporal_motion_max_step_px")
-        self.renderer = GpuStereoRenderer(width, height, PROJECTION_FLAT_3D,
-                                         effective_eye_distance_mm(self.config.TWO_DVR_EYE_DISTANCE_MM, self.config.TWO_DVR_STRENGTH),
-                                         self.config.TWO_DVR_HOLE_FILL, DEFAULT_FLAT_FOV_DEG,
-                                         **{n: getattr(self.config, "TWO_DVR_" + n.upper()) for n in names})
-        self.renderer.reset()
-        self.cut_detector = SceneCutDetector(threshold=self.config.TWO_DVR_SCENE_CUT_THRESHOLD) if self.config.TWO_DVR_SCENE_CUT else None
-        self.box = _letterbox_box(width, height, self.engine.size)
-        self.canvas = self.cp.zeros((self.engine.size, self.engine.size, 3), self.cp.uint8)
-        self.letterbox = self.module.get_function("nv12_to_rgb_letterbox")
-        self.p016_letterbox = self.module.get_function("p016_to_rgb_letterbox")
+        strength = self.config.TWO_DVR_STRENGTH * self.config.TWO_DVR_EYE_DISTANCE_MM / 65.0
+        self.renderer = PlayerStereo(width, height, session_for("trt", self.config.TWO_DVR_MODEL), strength=strength, cuda=True)
+        self.previous_index = None
 
-    def process(self, frame, index):
-        import numpy as np
-
-        # Use the same GPU letterbox kernel as live; only the small DA3 input
-        # crosses PCIe. The full decoded frame remains on the GPU.
-        rgb = self.rgb(frame)
-        x0, y0, nw, nh = self.box
-        canvas = self.canvas
-        from pipeline.pynv_io import GpuP016Frame
-        p016 = isinstance(frame, GpuP016Frame)
-        dtype = self.cp.uint16 if p016 else self.cp.uint8
-        kernel = self.p016_letterbox if p016 else self.letterbox
-        args = (frame.y.as_cupy(dtype).reshape(self.height, self.width),
-                frame.uv.as_cupy(dtype).reshape(self.height // 2, self.width), canvas,
-                np.int32(self.width), np.int32(self.height), np.int32(self.engine.size),
-                np.int32(x0), np.int32(y0), np.int32(nw), np.int32(nh))
-        if p016:
-            args += (np.int32(self.config.PASSTHROUGH_PYNV_10BIT_SHIFT),)
-        kernel(((self.engine.size + 15) // 16, (self.engine.size + 15) // 16, 1), self.block, args)
-        host = canvas.get()
-        if self.cut_detector is not None and self.cut_detector.step(host):
+    def process(self, frame, index, *, source_index=None):
+        position = index if source_index is None else source_index
+        if self.previous_index is not None and position <= self.previous_index:
             self.renderer.reset()
-        depth = self.engine.session.run([self.engine.output_name], {self.engine.input_name: host[None]})[0][0]
-        near = self.renderer.prepare_near_gpu(depth[y0:y0 + nh, x0:x0 + nw], canvas[y0:y0 + nh, x0:x0 + nw])
-        return self.nv12(self.renderer.render_into_gpu(rgb, near), index)
+        step = 1 if self.previous_index is None else max(1, position - self.previous_index)
+        rgb = self.renderer.render(self.rgb(frame), frame_step=step)
+        self.previous_index = position
+        return self.nv12(rgb, index)
 
 
 class RmStage(_RgbStage):

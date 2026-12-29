@@ -39,6 +39,20 @@ class TrtManifestTests(unittest.TestCase):
     def test_missing_manifest(self) -> None:
         self.assertEqual(trt_manifest.cache_status(actual_fp=self._fingerprint()), "missing")
 
+    def test_partial_or_truncated_engine_set_is_not_ready(self) -> None:
+        from ui.services.trt_warmup_process import _engine_entries
+        fp = self._fingerprint()
+        trt_manifest.shape_inferred_model_path(cache_dir=self.root).write_bytes(b"onnx")
+        for name in ("mono", "stereo"):
+            (self.root / f"{name}.engine").write_bytes(b"x" * (2 * 1024 * 1024))
+        trt_manifest.save_manifest(trt_manifest.build_manifest(fp, _engine_entries(self.root), 1))
+        self.assertEqual(trt_manifest.cache_status(actual_fp=fp), "ready")
+        stereo = self.root / "stereo.engine"
+        stereo.write_bytes(b"x" * (1024 * 1024))
+        self.assertEqual(trt_manifest.cache_status(actual_fp=fp), "failed")
+        stereo.unlink()
+        self.assertEqual(trt_manifest.cache_status(actual_fp=fp), "failed")
+
     def test_ready_manifest_requires_engine_file(self) -> None:
         fp = self._fingerprint()
         manifest = trt_manifest.build_manifest(

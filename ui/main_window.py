@@ -118,6 +118,7 @@ class MainWindow(QMainWindow):
         self.version_label.setStyleSheet("QLabel#VersionStatus { font-size: 9pt; }")
         self.statusBar().addPermanentWidget(self.version_label)
 
+        self.dashboard.matte_changed.connect(self.settings_page.sync_from_settings)
         self.dashboard.server_button.clicked.connect(self.toggle_server)
         self.dashboard.open_subtitle_page.connect(lambda: self._show_page("subtitle"))
         self.tools.open_offline.connect(self.open_offline)
@@ -284,8 +285,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, self.i18n.t("dialog.warning"), self.i18n.t("dialog.stop_offline_first"))
             return
         self.settings.save()
-        env = self.settings.server_env()
-        if self._gpu_repair_rebuild_trt:
+        env = self.settings.realtime_env()
+        if self._gpu_repair_rebuild_trt and env["PT_REALTIME_MATTE"] == "rvm":
             env["PT_ONNX_PROVIDERS"] = "TensorrtExecutionProvider,CUDAExecutionProvider,CPUExecutionProvider"
             env["PT_GPU_REPAIR_REBUILD_TRT"] = "1"
             self._gpu_repair_rebuild_trt = False
@@ -629,7 +630,8 @@ class MainWindow(QMainWindow):
                 self.startup_overlay.repair_gpu_cache_btn.setEnabled(True)
             return
 
-        rebuild_trt = str(self.settings.data.get("inference_backend") or "cuda").lower() == "tensorrt"
+        rebuild_trt = (self.settings.data.get("realtime_matte") == "rvm"
+                       and str(self.settings.data.get("inference_backend") or "cuda").lower() == "tensorrt")
         # The user-facing repair targets the application's standard cache root.
         # Diagnostic PT_* cache path overrides are intentionally left untouched.
         result = quarantine_gpu_caches(UI_ROOT / "runtime_cache")

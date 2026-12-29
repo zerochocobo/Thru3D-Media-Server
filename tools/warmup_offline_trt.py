@@ -31,7 +31,6 @@ def main() -> int:
         _copy_rvm_shared_1024_artifacts,
         _engine_entries,
         _prune_unusable_engine_artifacts,
-        _rvm_shared_1024_artifacts_available,
         _run_static_shape,
         _shape_inferred_model_path,
         _static_model_path,
@@ -74,7 +73,6 @@ def main() -> int:
 
     built_shapes: list[dict[str, object]] = []
     for index, (input_size, batch, downsample) in enumerate(RVM_OFFLINE_TRT_SHAPES, 1):
-        shared_1024 = input_size == 1024 and downsample == 0.5
         print(
             f"STAGE:{index}:start:Building offline RVM TensorRT input={input_size} batch={batch} downsample={downsample}",
             flush=True,
@@ -83,10 +81,9 @@ def main() -> int:
         config.RVM_DOWNSAMPLE_RATIO = float(downsample)
         static_path = _static_model_path(source_model, cache_dir, batch, input_size, downsample)
         shape_start = time.perf_counter()
-        if shared_1024 and _rvm_shared_1024_artifacts_available(cache_dir, source_model):
-            print("INFO:Offline RVM 1024 cache already available; skipping TensorRT build", flush=True)
-        else:
-            _run_static_shape(static_path, batch, input_size, downsample)
+        # The second static graph can exist with only the first batch's engine.
+        # Let ORT load a matching engine or build the missing shape.
+        _run_static_shape(static_path, batch, input_size, downsample)
         built_shapes.append(
             {
                 "input_size": input_size,

@@ -330,6 +330,7 @@ class OfflinePage(QWidget):
         combo = _fit_combo(QComboBox())
         combo.addItem("", "rvm_fast")
         combo.addItem("", "matanyone2")
+        combo.addItem("", "t768")
         return combo
 
     def _precision_combo(self) -> QComboBox:
@@ -775,10 +776,12 @@ class OfflinePage(QWidget):
 
     def _trt_model_key_for_scope(self, scope: str) -> str:
         combo = self.single_engine if scope == "single" else self.batch_engine
+        if combo.currentData() == "t768":
+            return "t768"
         return TRT_MODEL_MATANYONE2 if str(combo.currentData()) == "matanyone2" else TRT_MODEL_RVM
 
     def _trt_setting_key(self, scope: str, model_key: str) -> str:
-        model_part = "matanyone2" if model_key == TRT_MODEL_MATANYONE2 else "rvm"
+        model_part = {TRT_MODEL_MATANYONE2: "matanyone2", TRT_MODEL_RVM: "rvm", "t768": "t768"}[model_key]
         return f"offline_{scope}_trt_{model_part}_enabled"
 
     def _offline_trt_enabled(self, scope: str, model_key: str) -> bool:
@@ -817,6 +820,17 @@ class OfflinePage(QWidget):
             if not hasattr(self, f"{scope}_trt_status_label"):
                 continue
             model_key = self._trt_model_key_for_scope(scope)
+            custom = model_key == "t768"
+            getattr(self, f"{scope}_trt_configure_button").setVisible(not custom)
+            if custom:
+                switch = getattr(self, f"{scope}_trt_enabled")
+                switch.blockSignals(True)
+                switch.setEnabled(getattr(self, f"{scope}_engine").isEnabled())
+                switch.setChecked(self._offline_trt_enabled(scope, model_key))
+                switch.blockSignals(False)
+                switch.setToolTip("")
+                getattr(self, f"{scope}_trt_status_label").setText(self.i18n.t("trt.on_demand"))
+                continue
             self._refresh_trt_cache_watcher(scope, model_key)
             status = self._trt_status(model_key)
             model_text = self.i18n.t("trt.model_matanyone2" if model_key == TRT_MODEL_MATANYONE2 else "trt.model_rvm")
@@ -1170,6 +1184,11 @@ class OfflinePage(QWidget):
         self.process.start(args, env)
 
     def _apply_offline_trt_env(self, env: dict[str, str], scope: str, engine: str) -> None:
+        if engine == "t768":
+            env["PT_OFFLINE_T768_TRT_ENABLE"] = "1" if self._offline_trt_enabled(scope, engine) else "0"
+            env["PT_OFFLINE_RVM_TRT_ENABLE"] = "0"
+            env["PT_OFFLINE_MATANYONE2_TRT_ENABLE"] = "0"
+            return
         model_key = TRT_MODEL_MATANYONE2 if engine in {"matanyone2", "matanyone2_medium"} else TRT_MODEL_RVM
         enabled = self._offline_trt_enabled(scope, model_key)
         env["PT_OFFLINE_RVM_TRT_ENABLE"] = "1" if model_key == TRT_MODEL_RVM and enabled else "0"
@@ -1242,6 +1261,7 @@ class OfflinePage(QWidget):
         for combo in (self.single_engine, self.batch_engine):
             combo.setItemText(0, self.i18n.t("engine.rvm_fast"))
             combo.setItemText(1, self.i18n.t("engine.matanyone2"))
+            combo.setItemText(2, self.i18n.t("engine.t768"))
         for combo in (self.single_recognition, self.batch_recognition):
             combo.setItemText(0, self.i18n.t("recognition.yolo26m_efficientsam"))
             combo.setItemText(1, self.i18n.t("recognition.yolo26m_birefnet"))

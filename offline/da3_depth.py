@@ -9,6 +9,7 @@ ORT engines (rvm / birefnet) in this package.
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 import urllib.request
@@ -19,6 +20,7 @@ import numpy as np
 import onnxruntime as ort
 
 import config
+from utils.player_models import VIDEO_MODELS
 
 DA3_INPUT_SIZE = 518
 IMAGENET_MEAN = np.asarray([0.485, 0.456, 0.406], dtype=np.float32)[:, None, None]
@@ -43,6 +45,7 @@ DEFAULT_MODEL = "base"
 MODEL_FILES = {k: v["file"] for k, v in DA3_PRESETS.items()}
 _ENGINE_CACHE_LOCK = threading.Lock()
 _ENGINE_CACHE: dict[tuple[str, str], "Da3DepthEngine"] = {}
+TRT_PROVIDER = "TensorrtExecutionProvider"
 
 
 def normalize_model(model: str) -> str:
@@ -56,9 +59,7 @@ def model_preset(model: str) -> dict:
 
 
 def _trt_cache_dir(model: str) -> Path:
-    path = config.ROOT / "runtime_cache" / "da3_trt" / normalize_model(model)
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return config.ROOT / "runtime_cache" / "da3_trt" / (model if model in VIDEO_MODELS else normalize_model(model))
 
 
 def onnx_providers(provider: str, variant: str) -> list:
@@ -67,13 +68,15 @@ def onnx_providers(provider: str, variant: str) -> list:
     ~5 ms/frame on sm_120. Falls back to CUDA, then CPU."""
     available = set(ort.get_available_providers())
     chain: list = []
-    if provider == "trt" and "TensorrtExecutionProvider" in available:
+    if provider == "trt" and TRT_PROVIDER in available:
+        cache = _trt_cache_dir(variant)
+        cache.mkdir(parents=True, exist_ok=True)
         chain.append((
-            "TensorrtExecutionProvider",
+            TRT_PROVIDER,
             {
                 "trt_fp16_enable": True,
                 "trt_engine_cache_enable": True,
-                "trt_engine_cache_path": str(_trt_cache_dir(variant)),
+                "trt_engine_cache_path": str(cache),
                 "trt_timing_cache_enable": True,
                 # Pin workspace so the engine hash does not depend on free VRAM at
                 # build time -- otherwise the realtime (post-GPU-warmup) and offline
@@ -83,7 +86,11 @@ def onnx_providers(provider: str, variant: str) -> list:
             },
         ))
     if provider in ("trt", "cuda") and "CUDAExecutionProvider" in available:
-        chain.append("CUDAExecutionProvider")
+        search = config.CUDA_CUDNN_CONV_ALGO_SEARCH.strip()
+        if search:
+            chain.append(("CUDAExecutionProvider", {"cudnn_conv_algo_search": search}))
+        else:
+            chain.append("CUDAExecutionProvider")
     chain.append("CPUExecutionProvider")
     return chain
 
@@ -93,9 +100,35 @@ def default_model_path(model: str) -> Path:
 
 
 def trt_engine_cached(model: str) -> bool:
-    """True if a TensorRT engine has been built+cached for this preset."""
-    cache = config.ROOT / "runtime_cache" / "da3_trt" / normalize_model(model)
-    return cache.is_dir() and any(cache.glob("*.engine"))
+    """A timing cache, empty file or engine for another preset is insufficient."""
+    if model not in VIDEO_MODELS and model not in DA3_PRESETS:
+        return False
+    for path in _trt_cache_dir(model).glob("*.engine"):
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return True
+        except OSError:
+            # A cache may be removed by another process while checking it.
+            continue
+    return False
+
+
+def require_trt_engine(model: str, providers: list[str]) -> None:
+    """Check the session *after* inference, when ORT may have fallen back."""
+    active = providers[0] if providers else "unknown"
+    if active != TRT_PROVIDER:
+        raise RuntimeError(f"{model} requires {TRT_PROVIDER}, got {active}")
+    if not trt_engine_cached(model):
+        raise RuntimeError(f"no non-empty TensorRT engine for {model} in {_trt_cache_dir(model)}")
+
+
+def warn_depth_fallback(model: str, requested: str, providers: list[str]) -> None:
+    expected = {"trt": TRT_PROVIDER, "cuda": "CUDAExecutionProvider"}.get(requested)
+    active = providers[0] if providers else "unknown"
+    if expected and expected != active:
+        logging.getLogger(__name__).warning(
+            "%s requested %s, falling back to %s. Check NVIDIA runtime DLLs.", model, expected, active
+        )
 
 
 # --- model download ---------------------------------------------------------
@@ -228,7 +261,7 @@ class Da3DepthEngine:
         self.session = ort.InferenceSession(
             str(path), sess_options=opts, providers=onnx_providers(provider, self.model)
         )
-        self.providers = self.session.get_providers()
+        warn_depth_fallback(self.model, provider, self.providers)
         self.input_name = self.session.get_inputs()[0].name
         self.output_name = self.session.get_outputs()[0].name
         # Folded-preprocess models take a uint8 (B,size,size,3) canvas and do the
@@ -237,6 +270,10 @@ class Da3DepthEngine:
         self.folded = "uint8" in str(self.session.get_inputs()[0].type)
         # Reused letterbox canvas (single-frame hot path).
         self._canvas = np.zeros((self.size, self.size, 3), dtype=np.uint8)
+
+    @property
+    def providers(self):
+        return self.session.get_providers()
 
     # -- preprocessing -------------------------------------------------------
 

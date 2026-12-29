@@ -14,6 +14,72 @@ import offline.convert as convert
 
 
 class OfflineConvertTests(unittest.TestCase):
+    def test_matting_model_checks_respect_legacy_folder_and_selected_prepass(self) -> None:
+        root = Path("build/tests")
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as tmp, patch.object(convert, "ROOT", Path(tmp)):
+            args = SimpleNamespace(engine="matanyone2_medium", matanyone2_size=512)
+            self.assertIn("matanyone2_onnx_512_bs1", convert._missing_matting_model(args))
+            legacy = Path(tmp) / "models/matanyone2_onnx"
+            legacy.mkdir(parents=True)
+            (legacy / "manifest.json").touch()
+            for stage in ("image_key", "mask_memory", "first_frame_refine", "propagate"):
+                (legacy / f"matanyone2_{stage}.onnx").touch()
+            self.assertEqual(convert._missing_matting_model(args), "")
+            args.engine = "matanyone2"
+            self.assertIn("missing SAM3", convert._missing_matting_model(args))
+
+    def test_missing_video_tools_stops_batch_before_scanning(self) -> None:
+        with (
+            patch.object(convert.shutil, "which", return_value=None),
+            patch.object(convert, "_video_files") as scan,
+            patch.object(sys, "stdout", io.StringIO()) as log,
+        ):
+            self.assertEqual(convert.main(["batch", "."]), 1)
+        scan.assert_not_called()
+        self.assertIn("ffprobe.exe and ffmpeg.exe", log.getvalue())
+
+    def test_batch_reports_probe_failure_and_continues_to_real_codec_error(self) -> None:
+        root = Path("build/tests")
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            for name in ("1损坏.mp4", "2音频.mp4", "3视频.mp4"):
+                (Path(tmp) / name).touch()
+            probes = [
+                RuntimeError("moov atom not found"),
+                {"streams": []},
+                {"streams": [{"codec_name": "prores", "width": 720, "height": 480}]},
+            ]
+            with (
+                patch.object(convert.shutil, "which", side_effect=lambda name: name),
+                patch.object(convert, "detect_nvidia_gpu_requirement", return_value=SimpleNamespace(detected=False)),
+                patch("utils.video_metadata.run_ffprobe_json", side_effect=probes),
+                patch.object(sys, "stdout", io.StringIO()) as log,
+            ):
+                self.assertEqual(convert.main(["batch", tmp]), 1)
+            output = log.getvalue()
+            self.assertIn("1损坏.mp4 (ffprobe: moov atom not found)", output)
+            self.assertIn("2音频.mp4 (ffprobe: no video stream)", output)
+            self.assertIn("3视频.mp4. input codec=prores", output)
+            self.assertEqual(output.count("unsupported source video"), 1)
+
+    def test_probe_retries_after_failure_including_non_strict_cache_lookup(self) -> None:
+        src = Path(__file__)
+        valid = {"streams": [{"codec_name": "h264", "width": 640, "height": 360}]}
+        with (
+            patch("utils.video_metadata._video_probe_cache", {}),
+            patch("utils.video_metadata.run_ffprobe_json", side_effect=[
+                FileNotFoundError("ffprobe"), OSError("bad executable"), valid,
+            ]) as probe,
+            patch.object(sys, "stdout", io.StringIO()) as log,
+        ):
+            self.assertFalse(convert.probe_video_metadata(src).codec.codec_name)
+            self.assertIsNone(convert._probe_source(src))
+            self.assertIn("bad executable", log.getvalue())
+            self.assertEqual(convert._probe_source(src).codec.width, 640)
+            self.assertEqual(convert._probe_source(src).codec.codec_name, "h264")
+            self.assertEqual(probe.call_count, 3)
+
     def test_source_selection_reaches_alpha_tool_for_single_and_batch(self) -> None:
         for command in ("single", "batch"):
             for projection, fov, expected in (("auto", 200, -1), ("hequirect", 190, 0), ("fisheye", 180, 180), ("fisheye", 190, 190), ("fisheye", 200, 200)):
@@ -91,6 +157,30 @@ class OfflineConvertTests(unittest.TestCase):
             (root / done).write_text("x", encoding="utf-8")
         files = convert._video_files(root, recursive=False)
         self.assertEqual([p.name for p in files], ["a.mp4"])
+
+    def test_t768_uses_fixed_graph_without_rvm_cache(self):
+        import config
+        from unittest.mock import patch
+
+        for mode in ("green", "alpha"):
+            args = SimpleNamespace(mode=mode, engine="t768", start=0, duration=0,
+                                   fps=0, bitrate="source", preset="P5")
+            cmd = convert._base_cmd(args, Path("input.mp4"), Path("out.mp4"))
+            graph = cmd[cmd.index("--model") + 1]
+            self.assertEqual(Path(graph).name, config.SELF_TRAINED["t768"][0])
+            self.assertEqual(cmd[cmd.index("--input-size") + 1], "768")
+            with patch.dict(vars(config)):
+                config.configure_offline_matte(graph)
+                self.assertTrue(config.MATTING_SQUARE)
+                self.assertEqual(config.MATTING_INPUT_SIZE, 768)
+                self.assertFalse(config.RVM_ALPHA_SMOOTH)
+            for enabled in ("0", "1"):
+                env = convert._offline_child_env(args, {
+                    "PT_ONNX_PROVIDERS": convert.TRT_PROVIDER_CHAIN,
+                    "PT_OFFLINE_T768_TRT_ENABLE": enabled,
+                })
+                self.assertEqual("TensorrtExecutionProvider" in env["PT_ONNX_PROVIDERS"], enabled == "1")
+                self.assertNotIn("PT_OFFLINE_RVM_TRT", env)
 
     def test_command_uses_formal_arguments(self) -> None:
         args = SimpleNamespace(

@@ -37,7 +37,7 @@ from utils.cache_key import fingerprint, stat_key
 from utils.bitrate_estimator import effective_default_bitrate, parse_bitrate
 from utils.runtime_settings import get_light_match
 from utils.subprocess_hidden import hidden_subprocess_kwargs
-from utils.video_metadata import VideoProbeMetadata, cfr_source_index, probe_color_metadata, probe_timing_metadata, probe_video_metadata
+from utils.video_metadata import VideoProbeMetadata, cfr_rate, cfr_source_index, probe_color_metadata, probe_timing_metadata, probe_video_metadata
 
 log = get("pynv_stream")
 
@@ -216,26 +216,28 @@ def _mux_intermediate_ts_probe_args() -> list[str]:
     return args
 
 
-def _mpegts_tick_for_fps(fps: float) -> int:
-    if abs(fps - (60000.0 / 1001.0)) < 0.001:
-        return 1502
-    return int((90000.0 / fps) + 0.5) if fps > 0 else 3000
+def _mpegts_timestamps(fps: float) -> str:
+    # Round each absolute timestamp. Rounding the frame period instead loses
+    # half a 90 kHz tick per frame at 60000/1001 (about 1.2 seconds/hour).
+    ticks = 90000 / cfr_rate(fps if fps > 0 else 30)
+    pts = f"round(N*{ticks.numerator}/{ticks.denominator})"
+    return f"setts=time_base=1/90000:pts={pts}:dts={pts}"
 
 
-def _face_beauty_cfr_plan(timing, info_fps: float, dec_len: int,
-                          start_sec: float, fps_cap: float) -> tuple[float, float, int, int, int]:
+def _cfr_plan(timing, info_fps: float, dec_len: int,
+              start_sec: float, fps_cap: float) -> tuple[float, float, int, int, int]:
     """Return source/output fps, output start/count and initial source frame.
 
-    FaceBeauty used to bypass the live FPS cap and process every 59.94fps source
-    frame even when DLNA advertised 40fps. Keep the CFR mapping in one testable
-    helper so seek and frame dropping use the same rules as the main live path.
+    Use the decoder's video length, independent of audio/container duration.
+    Subtract the seek offset only after calculating the whole output timeline.
     """
     source_fps = float(timing.source_fps or info_fps or 30.0)
     fps = float(timing.effective_fps(fps_cap))
-    start_out = max(0, int(round(float(start_sec) * fps)))
-    total_out = int(float(timing.duration or 0.0) * fps)
-    max_target = int((max(0, int(dec_len) - 1)) * fps / source_fps) + 1 if source_fps > 0 else int(dec_len)
-    target = max(1, min(max_target, total_out or max_target) - start_out)
+    if fps <= 0 or source_fps <= 0 or dec_len <= 0:
+        raise ValueError("CFR frame rate and decoder length must be positive")
+    start_out = max(0, round(float(start_sec) * fps))
+    total_out = max(1, round(int(dec_len) * cfr_rate(fps) / cfr_rate(source_fps)))
+    target = max(0, total_out - start_out)
     last_src = max(0, int(dec_len) - 1)
     initial_src = min(last_src, cfr_source_index(start_out, source_fps, fps))
     return source_fps, fps, start_out, target, initial_src
@@ -378,6 +380,27 @@ def make_frame_stage(
     )
 
 
+def _stream_subtitles(source, mode, width, height, processing_settings=None, *, alpha_flat=False):
+    """Use final output coordinates for both live and seek, including packed alpha."""
+    try:
+        if processing_settings is None:
+            path = find_subtitle_for_video(source)
+        else:
+            entry = processing_settings.get("subtitle")
+            path = Path(entry[0]) if entry else None
+        if path is None:
+            return None
+        renderer = SubtitleRenderer.for_output(
+            path, width, height, mode="alpha_flat" if alpha_flat else mode,
+            source_stem=source.stem,
+            settings=processing_settings.get("config") if processing_settings else None,
+        )
+        return renderer if renderer.enabled else None
+    except (OSError, ValueError, OverflowError) as exc:
+        log.warning("Subtitle load failed for %s: %s", source.name, exc)
+        return None
+
+
 def iter_pynv_passthrough_annexb_frames(
     src: Path,
     *,
@@ -411,7 +434,7 @@ def iter_pynv_passthrough_annexb_frames(
     dominated and throughput collapsed far below the live path's 60fps+. This
     generator pays that setup once and streams frames continuously like live, so
     a long run (a whole title / large span) runs at live throughput. The frame
-    layout's background filler drains it into per-frame files.
+    layout's background filler feeds a bounded in-memory window.
     """
     import PyNvVideoCodec as nvc
 
@@ -454,11 +477,12 @@ def iter_pynv_passthrough_annexb_frames(
         timing = meta.timing if meta is not None else probe_timing_metadata(source)
         if not timing.is_cfr:
             raise RuntimeError("slot PyNv GOP builder requires strong CFR source")
-        source_fps = float(timing.source_fps or info.fps or 30.0)
         fps_cap = config.PASSTHROUGH_MAX_FPS if max_fps is None else float(max_fps)
-        fps = float(timing.effective_fps(fps_cap))
-        if fps <= 0:
-            raise RuntimeError("slot PyNv GOP builder output fps unavailable")
+        source_fps, fps, start_out, remaining, initial_src_idx = _cfr_plan(
+            timing, info.fps, dec_len, start_sec, fps_cap)
+        target = min(int(frame_count), remaining)
+        if target <= 0:
+            return
         out_w, out_h = matter.pynv_scaled_size(info.width, info.height)
         frame_stage = make_frame_stage(
             mode,
@@ -483,31 +507,17 @@ def iter_pynv_passthrough_annexb_frames(
             alpha_packer = AlphaPacker(matter, src_fisheye_fov=alpha_src_fisheye_fov(source.stem))
 
         subtitle_overlay = GpuSubtitleOverlay()
-        subtitle_renderer = None
-        if processing_settings is None:
-            subtitle_path = find_subtitle_for_video(source)
-        else:
-            subtitle_entry = processing_settings.get("subtitle")
-            subtitle_path = Path(subtitle_entry[0]) if subtitle_entry else None
-        if subtitle_path is not None:
-            from pipeline.alpha_packer import is_sbs_vr_size
+        subtitle_renderer = _stream_subtitles(
+            source, mode, out_w, out_h, processing_settings,
+            alpha_flat=bool(alpha_packer and alpha_packer.projection_mode(alpha_process_w, alpha_process_h) == "flat2d_3d"),
+        )
 
-            # Alpha positions are projected by the packer from the pre-pack
-            # surface; every other stage blends directly into its output.
-            subtitle_w, subtitle_h = (alpha_process_w, alpha_process_h) if alpha_packer else (out_w, out_h)
-            subtitle_renderer = SubtitleRenderer(
-                subtitle_path, subtitle_w, subtitle_h,
-                stereo=mode == "two_dvr" or is_sbs_vr_size(subtitle_w, subtitle_h),
-                settings=processing_settings.get("config") if processing_settings else None,
-                blocking=True,
-            )
-
-        start_out = int(round(max(0.0, float(start_sec or 0.0)) * fps))
-        max_target = int((dec_len - 1) * fps / source_fps) + 1 if source_fps > 0 else dec_len
-        remaining = max(1, max_target - start_out)
-        target = min(max(1, int(frame_count or 1)), remaining)
-        initial_src_idx = min(dec_len - 1, cfr_source_index(start_out, source_fps, fps))
         decoder_mode = config.PASSTHROUGH_PYNV_DECODER
+        # Random SimpleDecoder jumps across a GOP can silently land one frame
+        # late (HEVC 10-bit 60000/1001 -> 30). Consume every source frame as
+        # in live 2D->3D, selecting the requested indices from the sequence.
+        if mode == "two_dvr" and fps < source_fps:
+            decoder_mode = "threaded_serial"
         if mode == "alpha" and decoder_mode == "threaded_serial" and not config.PASSTHROUGH_ALPHA_ALLOW_THREADED_DECODER:
             decoder_mode = "simple"
         alpha_threaded_owned_copy = mode == "alpha" and decoder_mode == "threaded_serial"
@@ -629,10 +639,12 @@ def iter_pynv_passthrough_annexb_frames(
                 frame = dec.frame_at(src_index)
                 if frame_stage is not None or alpha_threaded_owned_copy:
                     frame = frame.owned_copy()
+                if mode == "two_dvr" and frame_stage is not None:
+                    frame = frame_stage.process(frame, index, source_index=src_index)
                 yield index, frame
 
         frames = decoded_frames()
-        if frame_stage is not None:
+        if frame_stage is not None and mode != "two_dvr":
             frames = iter_stage_frames(frame_stage, frames)
         for i, (out_idx, frame) in enumerate(frames):
             if _cancelled():
@@ -704,11 +716,11 @@ def iter_pynv_passthrough_annexb_frames(
                     out_w=out_w,
                     out_slot=nv12_slot,
                 )
-            if alpha_packer is None:
-                subtitle_overlay._apply_subtitle_overlay(out_nv12, subtitle_renderer, out_idx / fps)
             cuda_stream = getattr(matting_module, "_CUDA_STREAM", None)
             if cuda_stream is not None:
                 cuda_stream.synchronize()
+            if alpha_packer is None:
+                subtitle_overlay._apply_subtitle_overlay(out_nv12, subtitle_renderer, out_idx / fps)
             app_frame = GpuNv12AppFrame(out_nv12, out_w, out_h)
             flags = 0
             if i == 0:
@@ -863,6 +875,13 @@ def _aac_output_args() -> list[str]:
     if config.PASSTHROUGH_AUDIO_MPEGTS_AAC_BITRATE:
         args.extend(["-b:a", config.PASSTHROUGH_AUDIO_MPEGTS_AAC_BITRATE])
     return args
+
+
+def _trim_audio_preroll(start_sec: float) -> list[str]:
+    # An input -ss seeks to the preceding keyframe. With stream copy FFmpeg
+    # keeps the intervening negative-PTS audio, delaying the first video frame.
+    # An output -ss 0 discards just that preroll on the rebased timeline.
+    return ["-ss", "0"] if start_sec > 0.001 else []
 
 
 def _aac_output_channel_layout() -> str:
@@ -1650,6 +1669,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                     *(["-ss", f"{self.start_sec:.3f}"] if self.start_sec > 0.001 else []),
                     "-i",
                     str(cache_path),
+                    *_trim_audio_preroll(self.start_sec),
                     "-c:a",
                     "copy",
                     "-f",
@@ -1684,6 +1704,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                     "-dn",
                     "-map",
                     "0:a:0?",
+                    *_trim_audio_preroll(self.start_sec),
                     "-c:a",
                     "copy",
                     "-f",
@@ -1768,7 +1789,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             "-an",
             "-c:v",
             "copy",
-            *_mpegts_video_bsf(f"setts=time_base=1/90000:pts=N*{_mpegts_tick_for_fps(fps)}:dts=N*{_mpegts_tick_for_fps(fps)}"),
+            *_mpegts_video_bsf(_mpegts_timestamps(fps)),
             *color_args,
             "-flush_packets",
             "1",
@@ -1905,7 +1926,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             "-an",
             "-c:v",
             "copy",
-            *_mpegts_video_bsf(f"setts=time_base=1/90000:pts=N*{_mpegts_tick_for_fps(fps)}:dts=N*{_mpegts_tick_for_fps(fps)}"),
+            *_mpegts_video_bsf(_mpegts_timestamps(fps)),
             *color_args,
             "-flush_packets",
             "1",
@@ -2182,12 +2203,14 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             if self.container == "mpegts" and audio_mode == "aac":
                 map_args.extend(_aac_output_args())
             else:
-                map_args.extend(["-c:a", "copy" if audio_mode == "copy" or audio_input is not None else "aac"])
+                copy_audio = audio_mode == "copy" or audio_input is not None
+                if copy_audio:
+                    map_args.extend(_trim_audio_preroll(self.start_sec))
+                map_args.extend(["-c:a", "copy" if copy_audio else "aac"])
                 if audio_mode == "aac" and audio_input is None and config.PASSTHROUGH_AUDIO_MPEGTS_AAC_BITRATE:
                     map_args.extend(["-b:a", config.PASSTHROUGH_AUDIO_MPEGTS_AAC_BITRATE])
             if self.container == "mpegts" and timestamp_mode == "setts":
-                tick = _mpegts_tick_for_fps(fps)
-                map_args.extend(_mpegts_video_bsf(f"setts=time_base=1/90000:pts=N*{tick}:dts=N*{tick}"))
+                map_args.extend(_mpegts_video_bsf(_mpegts_timestamps(fps)))
             elif self.container == "mpegts":
                 map_args.extend(_mpegts_video_bsf())
         cmd = [
@@ -2372,9 +2395,12 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             info = meta_dec.info
             dec_len = len(meta_dec)
             timing = self.metadata.timing if self.metadata is not None else probe_timing_metadata(self.src)
-            source_fps = float(timing.source_fps or info.fps or 30.0)
             fps_cap = config.PASSTHROUGH_MAX_FPS if self.max_fps is None else float(self.max_fps)
-            fps = float(timing.effective_fps(fps_cap))
+            if not timing.is_cfr:
+                meta_dec.stop()
+                raise RuntimeError("PyNv production stream requires strong CFR source")
+            source_fps, fps, start_out, target, initial_src_idx = _cfr_plan(
+                timing, info.fps, dec_len, self.start_sec, fps_cap)
             producer_pacing = bool(config.PASSTHROUGH_PRODUCER_REALTIME_PACING or fps_cap > 0)
             out_w, out_h = self.matter.pynv_scaled_size(info.width, info.height)
             frame_stage = make_frame_stage(
@@ -2401,14 +2427,6 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                 )
                 out_w, out_h = alpha_output_size(alpha_process_w, alpha_process_h)
             self.output_fps = fps
-            if not timing.is_cfr:
-                meta_dec.stop()
-                raise RuntimeError("PyNv production stream requires strong CFR source")
-            start_out = int(round(self.start_sec * fps))
-            target = max(0, int((timing.duration or info.duration or 0.0) * fps) - start_out)
-            max_target = int((dec_len - 1) * fps / source_fps) + 1 if source_fps > 0 else dec_len
-            target = min(target, max(1, max_target))
-            initial_src_idx = min(dec_len - 1, cfr_source_index(start_out, source_fps, fps))
             decoder_mode = config.PASSTHROUGH_PYNV_DECODER
             if (
                 self.output_mode == "alpha"
@@ -2517,22 +2535,8 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                     alpha_threaded_owned_copy,
                     config.PASSTHROUGH_ALPHA_ALLOW_THREADED_DECODER,
                 )
-            subtitle_renderer: SubtitleRenderer | None = None
-            log.info(
-                "[PYNV][%d] subtitle lookup config: enabled=%s exts=%s",
-                self.sid,
-                config.SUBTITLE_ENABLE,
-                config.SUBTITLE_EXTS,
-            )
-            subtitle_path = find_subtitle_for_video(self.src)
-            if subtitle_path is not None:
-                try:
-                    subtitle_renderer = SubtitleRenderer(subtitle_path, out_w, out_h)
-                    if not subtitle_renderer.enabled:
-                        subtitle_renderer = None
-                except Exception as e:
-                    subtitle_renderer = None
-                    log.warning("[PYNV][%d] subtitle load failed: %s error=%s", self.sid, subtitle_path.name, e)
+            subtitle_renderer = _stream_subtitles(
+                self.src, self.output_mode, out_w, out_h, alpha_flat=alpha_projection_mode == "flat2d_3d")
             bitrate_estimate = effective_default_bitrate(self.src, PYNV_BACKEND_LABEL)
             bitrate_bps = int(bitrate_estimate.bps)
             if self.output_mode == "superres":
@@ -3032,23 +3036,12 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
     def _worker_loop_two_dvr(self) -> None:
         reader_started = False
         try:
-            import numpy as np
             import cupy as cp
             import PyNvVideoCodec as nvc
-            from offline.da3_depth import ensure_model_available, warmup_depth_engine
-            from offline.two_dvr import _ensure_trt_cache
-            from offline.two_dvr_gpu import GpuStereoRenderer
-            from offline.two_dvr_pynv import DA3_SIZE, _NV12_RGB_KERNELS, _letterbox_box
-            from offline.two_dvr_render import (
-                DEFAULT_FLAT_FOV_DEG,
-                PROJECTION_FLAT_3D,
-                effective_eye_distance_mm,
-                strength_multiplier,
-            )
+            from pipeline.seek_effects import TwoDvrStage
 
             codec_meta = self.metadata.codec if self.metadata is not None else None
             bit_depth = int(codec_meta.bit_depth if codec_meta and codec_meta.bit_depth > 0 else 8)
-            shift_bits = int(config.PASSTHROUGH_PYNV_10BIT_SHIFT)
             meta_dec = PyNvSimpleDecoder(self.src, bit_depth=bit_depth)
             self._log_vram("two_dvr_decoder_metadata_created")
             info = meta_dec.info
@@ -3060,16 +3053,11 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             if not timing.is_cfr:
                 meta_dec.stop()
                 raise RuntimeError("2D->3D live requires strong CFR source")
-            source_fps = float(timing.source_fps or info.fps or 30.0)
             fps_cap = config.PASSTHROUGH_MAX_FPS if self.max_fps is None else float(self.max_fps)
-            fps = float(timing.effective_fps(fps_cap))
+            source_fps, fps, start_out, target, initial_src_idx = _cfr_plan(
+                timing, info.fps, dec_len, self.start_sec, fps_cap)
             self.output_fps = fps
             producer_pacing = bool(config.PASSTHROUGH_PRODUCER_REALTIME_PACING or fps_cap > 0)
-            start_out = int(round(self.start_sec * fps))
-            target = max(0, int((timing.duration or info.duration or 0.0) * fps) - start_out)
-            max_target = int((dec_len - 1) * fps / source_fps) + 1 if source_fps > 0 else dec_len
-            target = min(target, max(1, max_target))
-            initial_src_idx = min(dec_len - 1, cfr_source_index(start_out, source_fps, fps))
             meta_dec.stop()
             self._dec = PyNvThreadedSerialDecoder(
                 self.src,
@@ -3082,107 +3070,18 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             )
             self._log_vram("two_dvr_decoder_created")
 
-            model_variant = config.TWO_DVR_MODEL if config.TWO_DVR_MODEL in {"small", "base", "small_hd", "base_hd"} else "base"
-            hole_fill = config.TWO_DVR_HOLE_FILL if config.TWO_DVR_HOLE_FILL in {"inverse_warp", "soft_shift"} else "soft_shift"
-            strength = strength_multiplier(config.TWO_DVR_STRENGTH)
-            eye_distance = effective_eye_distance_mm(config.TWO_DVR_EYE_DISTANCE_MM, strength)
-            temporal_kwargs = {
-                "temporal_norm": bool(config.TWO_DVR_TEMPORAL_NORM),
-                "temporal_norm_alpha": float(config.TWO_DVR_TEMPORAL_NORM_ALPHA),
-                "temporal_norm_reset": float(config.TWO_DVR_TEMPORAL_NORM_RESET),
-                "temporal_depth": bool(config.TWO_DVR_TEMPORAL_DEPTH),
-                "temporal_depth_mode": str(config.TWO_DVR_TEMPORAL_DEPTH_MODE),
-                "temporal_depth_alpha": float(config.TWO_DVR_TEMPORAL_DEPTH_ALPHA),
-                "temporal_flow_diff": float(config.TWO_DVR_TEMPORAL_FLOW_DIFF),
-                "temporal_flow_consistency": float(config.TWO_DVR_TEMPORAL_FLOW_CONSISTENCY),
-                "temporal_flow_motion_gate": float(config.TWO_DVR_TEMPORAL_FLOW_MOTION_GATE),
-                "temporal_affine": bool(config.TWO_DVR_TEMPORAL_AFFINE),
-                "temporal_affine_max_scale": float(config.TWO_DVR_TEMPORAL_AFFINE_MAX_SCALE),
-                "temporal_affine_max_bias": float(config.TWO_DVR_TEMPORAL_AFFINE_MAX_BIAS),
-                "temporal_static_deadband_px": float(config.TWO_DVR_TEMPORAL_STATIC_DEADBAND_PX),
-                "temporal_static_max_step_px": float(config.TWO_DVR_TEMPORAL_STATIC_MAX_STEP_PX),
-                "temporal_motion_max_step_px": float(config.TWO_DVR_TEMPORAL_MOTION_MAX_STEP_PX),
-            }
-            log.info("[PYNV][%d] 2D->3D live model=%s ensure available", self.sid, model_variant)
-            if not ensure_model_available(model_variant, log=lambda m: log.info("[PYNV][%d] %s", self.sid, m)):
-                raise RuntimeError(f"DA3 model {model_variant} unavailable and download failed")
-            log.info("[PYNV][%d] 2D->3D live TensorRT cache ensure begin model=%s", self.sid, model_variant)
-            _ensure_trt_cache(model_variant, "trt")
-            engine = warmup_depth_engine(
-                variant=model_variant,
-                provider="trt",
-                log=lambda msg: log.info("[PYNV][%d] %s", self.sid, msg),
-            )
-            if not engine.folded:
-                raise RuntimeError("2D->3D live requires folded-preprocess DA3 model")
-            self._log_vram("two_dvr_da3_created")
-
             width, height = int(info.width), int(info.height)
-            renderer = GpuStereoRenderer(
-                width,
-                height,
-                PROJECTION_FLAT_3D,
-                eye_distance,
-                hole_fill,
-                DEFAULT_FLAT_FOV_DEG,
-                **temporal_kwargs,
-            )
-            renderer.reset()
-            cut_detector = None
-            if config.TWO_DVR_SCENE_CUT:
-                from utils.scene_detection import SceneCutDetector
-                cut_detector = SceneCutDetector(threshold=config.TWO_DVR_SCENE_CUT_THRESHOLD)
-            out_w, out_h = int(renderer.out_w), int(renderer.out_h)
-            if out_w > 8192:
-                raise RuntimeError(f"2D->3D live output width exceeds 8K: {out_w}")
-            da3_size = int(engine.size)   # 518 (base/small) or 1036 (hd presets)
-            x0, y0, nw, nh = _letterbox_box(width, height, da3_size)
-            subtitle_renderer: SubtitleRenderer | None = None
-            subtitle_path = find_subtitle_for_video(self.src)
-            if subtitle_path is not None:
-                try:
-                    subtitle_renderer = SubtitleRenderer(subtitle_path, out_w, out_h)
-                    if not subtitle_renderer.enabled:
-                        subtitle_renderer = None
-                except Exception as e:
-                    subtitle_renderer = None
-                    log.warning("[PYNV][%d] subtitle load failed: %s error=%s", self.sid, subtitle_path.name, e)
+            stage = TwoDvrStage(width, height)
+            out_w, out_h = stage.output_size
+            subtitle_renderer = _stream_subtitles(self.src, self.output_mode, out_w, out_h)
 
             bitrate_estimate = effective_default_bitrate(self.src, PYNV_BACKEND_LABEL)
             bitrate = str(bitrate_estimate.bps)
             enc_kwargs = _pynv_encoder_kwargs(bitrate=bitrate, fps=f"{fps:.6f}")
             self._enc = nvc.CreateEncoder(out_w, out_h, "NV12", False, **enc_kwargs)
             self._log_vram("two_dvr_encoder_created")
-            temporal_depth_on = temporal_kwargs["temporal_depth"] and temporal_kwargs["temporal_depth_mode"] != "off"
-            log.info(
-                "[PYNV][%d] 2D->3D live start: source=%dx%d output=%dx%d source_fps=%.3f output_fps=%.3f "
-                "target=%d model=%s provider=%s hole_fill=%s strength=%.2f eye_distance=%.1fmm "
-                "temporal_norm=%s norm_alpha=%.2f temporal_depth=%s depth_mode=%s depth_alpha=%.2f "
-                "affine=%s deadband_px=%.2f static_step_px=%.2f motion_step_px=%.2f container=%s",
-                self.sid,
-                width,
-                height,
-                out_w,
-                out_h,
-                source_fps,
-                fps,
-                target,
-                model_variant,
-                engine.providers[0] if engine.providers else "unknown",
-                hole_fill,
-                strength,
-                eye_distance,
-                "on" if temporal_kwargs["temporal_norm"] else "off",
-                temporal_kwargs["temporal_norm_alpha"],
-                "on" if temporal_depth_on else "off",
-                temporal_kwargs["temporal_depth_mode"],
-                temporal_kwargs["temporal_depth_alpha"],
-                "on" if temporal_kwargs["temporal_affine"] else "off",
-                temporal_kwargs["temporal_static_deadband_px"],
-                temporal_kwargs["temporal_static_max_step_px"],
-                temporal_kwargs["temporal_motion_max_step_px"],
-                self.container,
-            )
+            log.info("[PYNV][%d] 2D->3D stretch + scene lock: %dx%d -> %dx%d @ %.3f fps, %s",
+                     self.sid, width, height, out_w, out_h, fps, stage.renderer.session.providers[0])
 
             mux_duration = max(0.0, float(timing.duration or info.duration or 0.0) - self.start_sec)
             self._mux = self._open_muxer(fps, mux_duration)
@@ -3195,20 +3094,6 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             if self._video_mux is not None:
                 threading.Thread(target=self._video_stderr_loop, name="pynv-video-stderr", daemon=True).start()
             reader_started = True
-
-            mod = cp.RawModule(code=_NV12_RGB_KERNELS)
-            k_to_rgb = mod.get_function("nv12_to_rgb")
-            k_lb = mod.get_function("nv12_to_rgb_letterbox")
-            k_p016_to_rgb = mod.get_function("p016_to_rgb")
-            k_p016_lb = mod.get_function("p016_to_rgb_letterbox")
-            k_to_nv12 = mod.get_function("rgb_to_nv12")
-            rgb_g = cp.empty((height, width, 3), cp.uint8)
-            canvas_g = cp.empty((da3_size, da3_size, 3), cp.uint8)
-            out_nv12 = cp.empty((out_h * 3 // 2, out_w), cp.uint8)
-            bx = (16, 16, 1)
-            grid = ((width + 15) // 16, (height + 15) // 16, 1)
-            grid_lb = ((da3_size + 15) // 16, (da3_size + 15) // 16, 1)
-            grid_out = ((out_w + 15) // 16, (out_h + 15) // 16, 1)
 
             t_start = time.perf_counter()
             interval_start = t_start
@@ -3235,45 +3120,9 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                 if i == 0:
                     log.info("[PYNV][%d] 2D->3D first frame decode begin src_idx=%d", self.sid, src_idx)
                 frame = self._dec.frame_at(src_idx).owned_copy()
-                is_p016 = isinstance(frame, GpuP016Frame)
-                if is_p016:   # 10-bit -> 8-bit RGB
-                    y_g = frame.y.as_cupy(cp.uint16).reshape(height, width)
-                    uv_g = frame.uv.as_cupy(cp.uint16).reshape(height // 2, width)
-                else:
-                    y_g = frame.y.as_cupy(cp.uint8).reshape(height, width)
-                    uv_g = frame.uv.as_cupy(cp.uint8).reshape(height // 2, width)
                 t1 = time.perf_counter()
-                if i == 0:
-                    log.info("[PYNV][%d] 2D->3D first frame depth begin decode_ms=%.1f", self.sid, (t1 - t0) * 1000.0)
-                if is_p016:
-                    k_p016_lb(
-                        grid_lb, bx,
-                        (y_g, uv_g, canvas_g, np.int32(width), np.int32(height), np.int32(da3_size),
-                         np.int32(x0), np.int32(y0), np.int32(nw), np.int32(nh), np.int32(shift_bits)),
-                    )
-                else:
-                    k_lb(
-                        grid_lb, bx,
-                        (y_g, uv_g, canvas_g, np.int32(width), np.int32(height), np.int32(da3_size),
-                         np.int32(x0), np.int32(y0), np.int32(nw), np.int32(nh)),
-                    )
-                canvas = canvas_g.get()[None]
-                if cut_detector is not None and cut_detector.step(canvas[0]):
-                    renderer.reset()  # scene-cut: re-seed depth band/base for the new shot
-                depth = engine.session.run([engine.output_name], {engine.input_name: canvas})[0][0]
-                near_g = renderer.prepare_near_gpu(
-                    depth[y0:y0 + nh, x0:x0 + nw],
-                    canvas_g[y0:y0 + nh, x0:x0 + nw],
-                )
+                out_nv12 = stage.process(frame, out_idx, source_index=src_idx)
                 t2 = time.perf_counter()
-                if i == 0:
-                    log.info("[PYNV][%d] 2D->3D first frame render begin depth_ms=%.1f", self.sid, (t2 - t1) * 1000.0)
-                if is_p016:
-                    k_p016_to_rgb(grid, bx, (y_g, uv_g, rgb_g, np.int32(width), np.int32(height), np.int32(shift_bits)))
-                else:
-                    k_to_rgb(grid, bx, (y_g, uv_g, rgb_g, np.int32(width), np.int32(height)))
-                sbs_rgb = renderer.render_into_gpu(rgb_g, near_g)
-                k_to_nv12(grid_out, bx, (sbs_rgb, out_nv12, np.int32(out_w), np.int32(out_h)))
                 self._apply_subtitle_overlay(out_nv12, subtitle_renderer, out_idx / fps if fps > 0 else 0.0)
                 cp.cuda.get_current_stream().synchronize()
                 t3 = time.perf_counter()
@@ -3442,7 +3291,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                 meta_dec.stop()
                 raise RuntimeError("face beauty live requires strong CFR source")
             fps_cap = config.PASSTHROUGH_MAX_FPS if self.max_fps is None else float(self.max_fps)
-            source_fps, fps, start_out, target, s0 = _face_beauty_cfr_plan(
+            source_fps, fps, start_out, target, s0 = _cfr_plan(
                 timing, float(info.fps or 0.0), dec_len, self.start_sec, fps_cap)
             self.output_fps = fps
             producer_pacing = bool(config.PASSTHROUGH_PRODUCER_REALTIME_PACING or fps_cap > 0)
@@ -3482,17 +3331,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             self._log_vram("face_beauty_engines_created")
 
             out_w, out_h = width, height
-            subtitle_renderer: SubtitleRenderer | None = None
-            subtitle_path = find_subtitle_for_video(self.src)
-            if subtitle_path is not None:
-                try:
-                    subtitle_renderer = SubtitleRenderer(subtitle_path, out_w, out_h)
-                    if not subtitle_renderer.enabled:
-                        subtitle_renderer = None
-                except Exception as e:
-                    subtitle_renderer = None
-                    log.warning("[PYNV][%d] face beauty subtitle load failed: %s error=%s",
-                                self.sid, subtitle_path.name, e)
+            subtitle_renderer = _stream_subtitles(self.src, self.output_mode, out_w, out_h)
 
             bitrate_estimate = effective_default_bitrate(self.src, PYNV_BACKEND_LABEL)
             enc_kwargs = _pynv_encoder_kwargs(bitrate=str(bitrate_estimate.bps), fps=f"{fps:.6f}")
@@ -3565,8 +3404,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
                             break
                 t_enc0 = time.perf_counter()
                 k_to_nv12(grid_out, bx, (rgb_g, out_nv12, np.int32(out_w), np.int32(out_h)))
-                self._apply_subtitle_overlay(out_nv12, subtitle_renderer,
-                                             idx / source_fps if source_fps > 0 else 0.0)
+                self._apply_subtitle_overlay(out_nv12, subtitle_renderer, out_idx / fps)
                 cp.cuda.get_current_stream().synchronize()
                 flags = 0
                 if i == 0:
@@ -3718,16 +3556,7 @@ class PyNvPassthroughStream(GpuSubtitleOverlay):
             self._log_vram("rm_engines_created")
 
             out_w, out_h = width, height
-            subtitle_renderer: SubtitleRenderer | None = None
-            subtitle_path = find_subtitle_for_video(self.src)
-            if subtitle_path is not None:
-                try:
-                    subtitle_renderer = SubtitleRenderer(subtitle_path, out_w, out_h)
-                    if not subtitle_renderer.enabled:
-                        subtitle_renderer = None
-                except Exception as e:
-                    subtitle_renderer = None
-                    log.warning("[PYNV][%d] RM subtitle load failed: %s error=%s", self.sid, subtitle_path.name, e)
+            subtitle_renderer = _stream_subtitles(self.src, self.output_mode, out_w, out_h)
 
             bitrate_estimate = effective_default_bitrate(self.src, PYNV_BACKEND_LABEL)
             bitrate = str(bitrate_estimate.bps)
